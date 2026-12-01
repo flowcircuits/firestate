@@ -7,6 +7,30 @@ import {
 } from 'firebase/firestore'
 import type { DeepPartial, FirestoreObject } from '../types'
 
+// User map keys must never fall through to Object.prototype. Reads of keys
+// obtained from Object.keys/entries on the same object are already own-only.
+const ownValue = (object: Record<string, unknown>, key: string): unknown =>
+    Object.hasOwn(object, key) ? object[key] : undefined
+
+// Assignment to __proto__ invokes an inherited setter on ordinary objects.
+// Keep ordinary object prototypes while storing that name as a data property.
+const setOwn = (
+    object: Record<string, unknown>,
+    key: string,
+    value: unknown
+): void => {
+    if (key === '__proto__') {
+        Object.defineProperty(object, key, {
+            value,
+            enumerable: true,
+            configurable: true,
+            writable: true,
+        })
+    } else {
+        object[key] = value
+    }
+}
+
 /**
  * Check if a value is a plain object (not array, null, or special Firestore type)
  */
@@ -93,7 +117,9 @@ export const isDeepEqual = (a: unknown, b: unknown): boolean => {
         const keysA = Object.keys(a)
         const keysB = Object.keys(b)
         if (keysA.length !== keysB.length) return false
-        return keysA.every((key) => isDeepEqual(a[key], b[key]))
+        return keysA.every(
+            (key) => Object.hasOwn(b, key) && isDeepEqual(a[key], b[key])
+        )
     }
 
     return false
@@ -138,7 +164,8 @@ export const valuesEqualForNoOp = (a: unknown, b: unknown): boolean => {
         // `valuesEqualForNoOp(undefined, undefined) === true`.
         const keys = new Set([...Object.keys(a), ...Object.keys(b)])
         for (const key of keys) {
-            if (!valuesEqualForNoOp(a[key], b[key])) return false
+            if (!valuesEqualForNoOp(ownValue(a, key), ownValue(b, key)))
+                return false
         }
         return true
     }
@@ -192,13 +219,13 @@ export const computeDiff = <T extends FirestoreObject>(
 
     // Check for changed or added fields
     for (const key of Object.keys(to)) {
-        const fromValue = from[key]
+        const fromValue = ownValue(from, key)
         const toValue = to[key]
 
         // Arrays are compared by value and replaced entirely
         if (Array.isArray(toValue)) {
             if (!isDeepEqual(fromValue, toValue)) {
-                diff[key] = toValue
+                setOwn(diff, key, toValue)
             }
             continue
         }
@@ -211,7 +238,7 @@ export const computeDiff = <T extends FirestoreObject>(
                     toValue
                 )
                 if (Object.keys(nestedDiff).length > 0) {
-                    diff[key] = nestedDiff
+                    setOwn(diff, key, nestedDiff)
                 }
             }
             continue
@@ -225,14 +252,14 @@ export const computeDiff = <T extends FirestoreObject>(
         // for the server to expand.
         if (isFirestoreOpaque(toValue)) {
             if (!opaqueEqual(toValue, fromValue)) {
-                diff[key] = toValue
+                setOwn(diff, key, toValue)
             }
             continue
         }
 
         // Primitives are compared directly
         if (toValue !== undefined && fromValue !== toValue) {
-            diff[key] = toValue
+            setOwn(diff, key, toValue)
         }
     }
 
@@ -240,8 +267,8 @@ export const computeDiff = <T extends FirestoreObject>(
     // is a valid Firestore value and is preserved via the primitive-comparison
     // branch above.
     for (const key of Object.keys(from)) {
-        if (to[key] === undefined) {
-            diff[key] = deleteField()
+        if (ownValue(to, key) === undefined) {
+            setOwn(diff, key, deleteField())
         }
     }
 
@@ -283,7 +310,7 @@ export const dropCommittedSentinels = (
     if (!committed) return edits
     for (const key of Object.keys(edits)) {
         const value = edits[key]
-        const sent = committed[key]
+        const sent = ownValue(committed, key)
         if (isFirestoreOpaque(value)) {
             if (opaqueEqual(value, sent)) {
                 delete edits[key]
@@ -336,15 +363,15 @@ export const applyDiffMutable = (
             // `Timestamp.now()` here, which silently shipped client clock
             // time to Firestore. The optimistic-display companion lives
             // in document.ts / collection.ts as `displayOverrides`.
-            ;(target as Record<string, unknown>)[key] = value
+            setOwn(target, key, value)
             continue
         }
 
         // Handle nested objects
         if (isPlainObject(value)) {
-            const existingValue = (target as Record<string, unknown>)[key]
+            const existingValue = ownValue(target, key)
             if (!isPlainObject(existingValue)) {
-                ;(target as Record<string, unknown>)[key] = {}
+                setOwn(target, key, {})
             }
             applyDiffMutable(
                 (target as Record<string, unknown>)[key] as FirestoreObject,
@@ -354,7 +381,7 @@ export const applyDiffMutable = (
         }
 
         // Handle primitives and arrays
-        ;(target as Record<string, unknown>)[key] = value
+        setOwn(target, key, value)
     }
 }
 
@@ -383,7 +410,7 @@ export const deepClone = <T>(value: T): T => {
 
     const result: Record<string, unknown> = {}
     for (const key of Object.keys(value)) {
-        result[key] = deepClone((value as Record<string, unknown>)[key])
+        setOwn(result, key, deepClone((value as Record<string, unknown>)[key]))
     }
     return result as T
 }
@@ -435,19 +462,21 @@ export const flattenDiff = (
         // Arrays, FieldValue sentinels, and Firestore value types are
         // opaque from flatten's perspective — kept at the path verbatim.
         if (Array.isArray(value) || isFirestoreOpaque(value)) {
-            result[path] = value
+            setOwn(result, path, value)
             continue
         }
 
         // Plain objects are recursively flattened
         if (isPlainObject(value)) {
             const nested = flattenDiff(value, path)
-            Object.assign(result, nested)
+            for (const [nestedPath, nestedValue] of Object.entries(nested)) {
+                setOwn(result, nestedPath, nestedValue)
+            }
             continue
         }
 
         // Primitives (strings, numbers, booleans, null)
-        result[path] = value
+        setOwn(result, path, value)
     }
 
     return result
@@ -513,9 +542,7 @@ export const flattenDiffToFieldPaths = (
  * as a path separator. Returns `[]` for an empty diff — callers should skip
  * the update entirely in that case.
  */
-export const diffToFieldPathArgs = (
-    diff: Record<string, unknown>
-): unknown[] =>
+export const diffToFieldPathArgs = (diff: Record<string, unknown>): unknown[] =>
     flattenDiffToFieldPaths(diff).flatMap((e) => [
         new FieldPath(...e.segments),
         e.value,
@@ -531,16 +558,20 @@ export const mergeDiffs = <T extends FirestoreObject>(
     const result = deepClone(first) as Record<string, unknown>
 
     for (const key of Object.keys(second)) {
-        const firstValue = result[key]
+        const firstValue = ownValue(result, key)
         const secondValue = (second as Record<string, unknown>)[key]
 
         if (isPlainObject(firstValue) && isPlainObject(secondValue)) {
-            result[key] = mergeDiffs(
-                firstValue as WithFieldValue<DeepPartial<FirestoreObject>>,
-                secondValue as WithFieldValue<DeepPartial<FirestoreObject>>
+            setOwn(
+                result,
+                key,
+                mergeDiffs(
+                    firstValue as WithFieldValue<DeepPartial<FirestoreObject>>,
+                    secondValue as WithFieldValue<DeepPartial<FirestoreObject>>
+                )
             )
         } else {
-            result[key] = secondValue
+            setOwn(result, key, secondValue)
         }
     }
 
@@ -575,11 +606,11 @@ export const applyDiff = <T extends FirestoreObject>(
 
     for (const key of Object.keys(diff)) {
         const value = (diff as Record<string, unknown>)[key]
-        const current = source[key]
+        const current = ownValue(source, key)
 
         // `deleteField()` drops the key; see applyDiffMutable.
         if (isDeleteField(value)) {
-            if (key in source) {
+            if (Object.hasOwn(source, key)) {
                 result ??= { ...source }
                 delete result[key]
             }
@@ -601,9 +632,9 @@ export const applyDiff = <T extends FirestoreObject>(
                   : deepClone(value)
               : value
 
-        if (!(key in source) || !Object.is(next, current)) {
+        if (!Object.hasOwn(source, key) || !Object.is(next, current)) {
             result ??= { ...source }
-            result[key] = next
+            setOwn(result, key, next)
         }
     }
 
@@ -645,9 +676,10 @@ export const replaceEqualDeep = <T>(prev: unknown, next: T): T => {
         let equal = keys.length === Object.keys(prev).length
         const result: Record<string, unknown> = {}
         for (const key of keys) {
-            const shared = replaceEqualDeep(prev[key], nextRecord[key])
-            if (!(key in prev) || shared !== prev[key]) equal = false
-            result[key] = shared
+            const previous = ownValue(prev, key)
+            const shared = replaceEqualDeep(previous, nextRecord[key])
+            if (!Object.hasOwn(prev, key) || shared !== previous) equal = false
+            setOwn(result, key, shared)
         }
         return (equal ? prev : result) as T
     }
@@ -734,7 +766,7 @@ export const diffContainsPath = (
         if (current === null || typeof current !== 'object') {
             return false
         }
-        if (!(part in (current as Record<string, unknown>))) {
+        if (!Object.hasOwn(current, part)) {
             return false
         }
         current = (current as Record<string, unknown>)[part]
@@ -768,7 +800,7 @@ export const extractDiffValue = (
         if (current === null || typeof current !== 'object') {
             return undefined
         }
-        if (!(part in (current as Record<string, unknown>))) {
+        if (!Object.hasOwn(current, part)) {
             return undefined
         }
         current = (current as Record<string, unknown>)[part]
@@ -803,13 +835,13 @@ export const createDiffAtPath = (
     for (let i = 0; i < parts.length - 1; i++) {
         const part = parts[i]
         if (part === undefined) continue
-        current[part] = {}
+        setOwn(current, part, {})
         current = current[part] as Record<string, unknown>
     }
 
     const lastPart = parts[parts.length - 1]
     if (lastPart !== undefined) {
-        current[lastPart] = value
+        setOwn(current, lastPart, value)
     }
 
     return result
@@ -838,15 +870,18 @@ export const unflattenDiff = (
         for (let i = 0; i < parts.length - 1; i++) {
             const part = parts[i]
             if (part === undefined) continue
-            if (!(part in current) || typeof current[part] !== 'object') {
-                current[part] = {}
+            if (
+                !Object.hasOwn(current, part) ||
+                typeof current[part] !== 'object'
+            ) {
+                setOwn(current, part, {})
             }
             current = current[part] as Record<string, unknown>
         }
 
         const lastPart = parts[parts.length - 1]
         if (lastPart !== undefined) {
-            current[lastPart] = value
+            setOwn(current, lastPart, value)
         }
     }
 
@@ -944,7 +979,7 @@ const setAtPath = (
 ): Record<string, unknown> => {
     const [part, ...rest] = parts
     if (part === undefined) return obj
-    const child = obj[part]
+    const child = ownValue(obj, part)
     return {
         ...obj,
         [part]: rest.length
