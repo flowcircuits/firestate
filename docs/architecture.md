@@ -56,6 +56,12 @@ same way. Outside production, `notify()` deep-freezes `syncState` and
 `localState` (`freezeDeepInDevelopment`), so any in-place mutation — internal or
 in app code — throws instead of corrupting the diff baseline.
 
+An empty map at a field path is a real pending value: changing `null` (or a
+missing field) to `{}` survives snapshot rebases and acknowledgements of
+unrelated writes in both document and collection subscriptions. It remains
+unsynced until it is written and confirmed. Diff flattening sends the empty
+map at its literal field path rather than omitting it.
+
 ## Shared subscriptions
 
 `src/core/shared-subscription.ts` is a registry that lets many hooks share one

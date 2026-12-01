@@ -207,10 +207,15 @@ export const computeDiff = <T extends FirestoreObject>(
         if (isPlainObject(toValue)) {
             if (!isDeepEqual(fromValue, toValue)) {
                 const nestedDiff = computeDiff(
-                    (fromValue as Record<string, unknown>) ?? {},
+                    isPlainObject(fromValue) ? fromValue : {},
                     toValue
                 )
-                if (Object.keys(nestedDiff).length > 0) {
+                // An empty map replacing a non-map is a value change,
+                // not an empty diff (e.g. null → {}).
+                if (
+                    Object.keys(nestedDiff).length > 0 ||
+                    !isPlainObject(fromValue)
+                ) {
                     diff[key] = nestedDiff
                 }
             }
@@ -288,7 +293,13 @@ export const dropCommittedSentinels = (
             if (opaqueEqual(value, sent)) {
                 delete edits[key]
             }
-        } else if (isPlainObject(value) && isPlainObject(sent)) {
+        } else if (
+            isPlainObject(value) &&
+            isPlainObject(sent) &&
+            Object.keys(value).length > 0
+        ) {
+            // Only prune maps emptied by removing committed sentinels. An
+            // already-empty map is a pending value, not a removable branch.
             dropCommittedSentinels(value, sent)
             if (Object.keys(value).length === 0) {
                 delete edits[key]
@@ -439,8 +450,8 @@ export const flattenDiff = (
             continue
         }
 
-        // Plain objects are recursively flattened
-        if (isPlainObject(value)) {
+        // Non-empty maps are recursively flattened; empty maps are leaf values.
+        if (isPlainObject(value) && Object.keys(value).length > 0) {
             const nested = flattenDiff(value, path)
             Object.assign(result, nested)
             continue
@@ -492,8 +503,8 @@ export const flattenDiffToFieldPaths = (
             continue
         }
 
-        // Plain objects are recursively flattened
-        if (isPlainObject(value)) {
+        // Non-empty maps are recursively flattened; empty maps are leaf values.
+        if (isPlainObject(value) && Object.keys(value).length > 0) {
             result.push(...flattenDiffToFieldPaths(value, segments))
             continue
         }

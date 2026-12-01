@@ -103,6 +103,64 @@ describe('diff utilities', () => {
         })
     })
 
+    describe('empty-map diffs', () => {
+        it.each([null, undefined, 0, 'old', [], Timestamp.fromMillis(1)])(
+            'preserves a non-map → empty-map change from %j',
+            (box) => {
+                const from = { box }
+                const diff = computeDiff<Record<string, unknown>>(from, {
+                    box: {},
+                })
+                expect(diff).toEqual({ box: {} })
+                expect(isDiffEmpty(diff)).toBe(false)
+                expect(applyDiff(from, diff)).toEqual({ box: {} })
+                const mutable: Record<string, unknown> = { box }
+                applyDiffMutable(mutable, diff)
+                expect(mutable).toEqual({ box: {} })
+            }
+        )
+
+        it('distinguishes an added empty map from an unchanged empty map', () => {
+            expect(computeDiff({}, { box: {} })).toEqual({ box: {} })
+            expect(computeDiff({ box: {} }, { box: {} })).toEqual({})
+            // Existing map edits still delete individual fields rather than
+            // replacing the whole map (preserving concurrent sibling edits).
+            expect(computeDiff({ box: { w: 1 } }, { box: {} })).toEqual({
+                box: { w: deleteField() },
+            })
+        })
+
+        it('preserves nested empty maps in both flattening forms', () => {
+            const diff = computeDiff(
+                { outer: { 'box.with.dot': null, unchanged: 1 } },
+                { outer: { 'box.with.dot': {}, unchanged: 1 } }
+            )
+            expect(diff).toEqual({ outer: { 'box.with.dot': {} } })
+            expect(flattenDiff(diff)).toEqual({ 'outer.box.with.dot': {} })
+            expect(flattenDiffToFieldPaths(diff)).toEqual([
+                { segments: ['outer', 'box.with.dot'], value: {} },
+            ])
+            expect(flattenDiff({})).toEqual({})
+            expect(flattenDiffToFieldPaths({})).toEqual([])
+        })
+
+        it('only prunes branches emptied by committed-sentinel cleanup', () => {
+            const timestamp = serverTimestamp()
+            const edits = {
+                box: {},
+                nested: { box: {}, at: timestamp },
+                onlySentinel: { at: timestamp },
+            }
+            expect(
+                dropCommittedSentinels(edits, {
+                    box: { w: 1 },
+                    nested: { box: {}, at: timestamp },
+                    onlySentinel: { at: timestamp },
+                })
+            ).toEqual({ box: {}, nested: { box: {} } })
+        })
+    })
+
     describe('applyDiff', () => {
         it('applies changes immutably', () => {
             const original = { name: 'old', count: 5 }

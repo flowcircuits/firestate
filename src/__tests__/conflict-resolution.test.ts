@@ -92,39 +92,39 @@ describe('optimistic conflict resolution', () => {
         it.each(['document', 'collection'] as const)(
             '%s keeps an unsent empty map through an unrelated acknowledgement',
             async (kind) => {
-                const sub = kind === 'document' ? makeDoc() : makeColl()
-                const snapshot = (data: Doc) => {
-                    if (kind === 'document') h.fireDocConfirmed(data)
-                    else h.fireCollectionSnapshot({ A: data })
-                }
-                const update = (diff: Doc) => {
+                const { sub, snapshot, update, data } = (() => {
                     if (kind === 'document') {
-                        // Both adapters use the public subscription writer.
-                        ;(sub as ReturnType<typeof makeDoc>)
-                            .getHandle()
-                            .update(diff)
-                    } else {
-                        ;(sub as ReturnType<typeof makeColl>)
-                            .getHandle()
-                            .update({ A: diff })
+                        const sub = makeDoc()
+                        return {
+                            sub,
+                            snapshot: (data: Doc) => h.fireDocConfirmed(data),
+                            update: (diff: Doc) => sub.getHandle().update(diff),
+                            data: () => sub.getState().data,
+                        }
                     }
-                }
-                const data = () =>
-                    kind === 'document'
-                        ? (sub as ReturnType<typeof makeDoc>).getState().data
-                        : (sub as ReturnType<typeof makeColl>).getState().data.A
+                    const sub = makeColl()
+                    return {
+                        sub,
+                        snapshot: (data: Doc) =>
+                            h.fireCollectionSnapshot({ A: data }),
+                        update: (diff: Doc) =>
+                            sub.getHandle().update({ A: diff }),
+                        data: () => sub.getState().data.A,
+                    }
+                })()
                 const writeArgs = () => {
-                    const commit = h.pendingCommits()[0]
+                    expect(h.pendingCommits()).toHaveLength(1)
+                    const commit = h.pendingCommits()[0]!
                     expect(commit.kind).toBe(
                         kind === 'document' ? 'update' : 'batch'
                     )
                     if (kind === 'collection') {
                         expect(commit.ops).toHaveLength(1)
-                        expect(commit.ops![0].type).toBe('update')
+                        expect(commit.ops![0]!.type).toBe('update')
                     }
                     return kind === 'document'
                         ? commit.fieldArgs
-                        : commit.ops![0].fieldArgs
+                        : commit.ops![0]!.fieldArgs
                 }
 
                 snapshot({ tag: 't0', box: { w: 1 } })
@@ -249,10 +249,7 @@ describe('optimistic conflict resolution', () => {
 
         it('returns to synced when the only local edit was to a remotely-deleted doc', () => {
             const sub = makeColl()
-            h.fireCollectionSnapshot({
-                X: { name: 'X', v: 1 },
-                Y: { name: 'Y' },
-            })
+            h.fireCollectionSnapshot({ X: { name: 'X', v: 1 }, Y: { name: 'Y' } })
 
             // This client edits only X.
             sub.getHandle().update({ X: { v: 2 } })
