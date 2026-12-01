@@ -289,6 +289,21 @@ State has three local edit cases:
 - schedules autosave
 - syncs later with `updateDoc(flattenDiff(diff))`
 
+`replaceAt(path, value)`:
+
+- requires current data, like `update`
+- builds the next local state with `replaceAtPath`, which replaces the subtree
+  at `path` instead of merging into it and copies only the maps along the path
+- then shares `update`'s pipeline: no-op collapse, undo entry, notify, autosave
+- syncs like any other local edit: the write is `computeDiff(syncState,
+  localState)`, so each key the replacement removed becomes a `deleteField()`
+  leaf. There is no separate write and no whole-map write at the parent path.
+
+Because the write is leaf-level, the rebase below treats a replacement like any
+other edit: a remote edit to another field survives, including a key a
+collaborator adds inside the replaced map, and a remote edit to a key the
+replacement removed loses (the re-derived edit still deletes it).
+
 `set(data)`:
 
 - validates with Zod when a schema is present
@@ -328,6 +343,10 @@ and `remove` bail rather than guessing what server fields exist.
 `add(data)` can auto-generate an id synchronously. It returns `undefined` if
 the mutation is dropped.
 
+`replaceAt([docId, ...field], value)` works as on a document, within document
+`docId`. It is ignored when the collection does not hold that document: unlike
+`update`, it never creates one.
+
 The continuous rebase (see Document Subscriptions) runs per document. It also
 enforces **deletes win**: a document present in the baseline but absent from the
 new snapshot was deleted remotely, so it is dropped from `localState` along with
@@ -348,8 +367,12 @@ Collection sync uses a Firestore write batch:
 - removed fields become `deleteField()`
 - arrays are replaced as whole values
 - nested plain objects are recursively diffed
+- a map that replaces a non-map value is diffed against `{}`, and written as
+  `{}` when it has no keys, so an empty map reaches the server; flattening
+  keeps an empty object as a value
 - `Timestamp` values are compared and cloned specially
-- `applyDiff` and `applyOverridesAtPaths` copy only the changed path
+- `applyDiff`, `replaceAtPath`, and `applyOverridesAtPaths` copy only the
+  changed path
 - `replaceEqualDeep` reuses every equal subtree of the previous value
 - Firestore sentinels are preserved while flattening
 
