@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { vi, describe, it, expect, beforeEach, afterEach, assert } from 'vitest'
 
 vi.mock('firebase/firestore', async () => {
     const actual =
@@ -78,10 +78,11 @@ describe.each(['document', 'collection'] as const)(
                     const value = sub.getState().data
                     return kind === 'document'
                         ? (value as Data)
-                        : (value as Record<string, Data>).X
+                        : (value as Record<string, Data>).X!
                 }
                 const expectWrite = (f: string) => {
                     const [commit] = h.pendingCommits()
+                    assert(commit)
                     expect(commit.kind).toBe(
                         kind === 'document' ? 'update' : 'batch'
                     )
@@ -90,7 +91,7 @@ describe.each(['document', 'collection'] as const)(
                     const args =
                         kind === 'document'
                             ? commit.fieldArgs
-                            : commit.ops?.[0].fieldArgs
+                            : commit.ops?.[0]?.fieldArgs
                     expect(args).toEqual([new FieldPath('f'), f])
                 }
 

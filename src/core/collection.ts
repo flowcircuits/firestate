@@ -117,6 +117,8 @@ export interface CollectionOptions<TData extends FirestoreObject> {
 interface CollectionInternalState<T extends FirestoreObject> {
     syncState: Record<string, T> | undefined
     localState: Record<string, T> | undefined
+    /** Submitted local state, consumed by the next snapshot's rebase. */
+    inflightLocalState: Record<string, T> | undefined
     isLoading: boolean
     isActive: boolean
     error: Error | undefined
@@ -203,6 +205,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const state: CollectionInternalState<TData> = {
         syncState: undefined,
         localState: undefined,
+        inflightLocalState: undefined,
         isLoading: !lazy,
         isActive: !lazy,
         error: undefined,
@@ -529,6 +532,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // can recognize committed FieldValue sentinels and drop them. Captured
         // before the await because localState may be re-edited mid-flight.
         const committing = deepClone(state.localState)
+        state.inflightLocalState = committing
 
         try {
             const batch = writeBatch(firestore)
@@ -578,6 +582,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             state.committedWrite = committing
         } catch (error) {
             console.error('Collection sync failed:', error)
+            state.inflightLocalState = undefined
             // Surface to React: handle.error reflects the failure and the
             // listener will keep state.localState so consumers can retry by
             // calling sync(). Autosave is not automatically rescheduled to
@@ -614,6 +619,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // A successful snapshot supersedes any previous read or write error.
         state.error = undefined
 
+        const inflight = state.inflightLocalState
+        state.inflightLocalState = undefined
         // Capture and consume the last committed batch before the rebase: a
         // FieldValue sentinel present in this payload has landed on the server,
         // so the rebase must drop it rather than re-derive it (see below).
@@ -640,10 +647,19 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 userEdits as Record<string, unknown>,
                 committed as Record<string, unknown> | undefined
             )
-            const rebased = applyDiff(
+            let rebased = applyDiff(
                 newSyncState as FirestoreObject,
                 userEdits
             ) as Record<string, TData>
+
+            if (inflight !== undefined) {
+                // Preserve edits made after sync(), including a return to the
+                // previous snapshot's value (absent from userEdits above).
+                rebased = applyDiff(
+                    rebased,
+                    computeDiff(inflight, currentLocal)
+                )
+            }
 
             // Deletes always win (Bug 2). A doc that existed in the baseline
             // but is gone from the server was deleted remotely → drop it and
