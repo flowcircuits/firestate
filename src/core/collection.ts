@@ -24,19 +24,22 @@ import type {
 import type { FirestateStore } from './store'
 import { getSnapshotBatcher } from './snapshot-batcher'
 import {
-    applyDiff,
     applyOverridesAtPaths,
-    computeDiff,
     deepClone,
     diffToFieldPathArgs,
     dropCommittedSentinels,
     freezeDeepInDevelopment,
     isDeepEqual,
-    observableStateChanged,
     reconcileDisplayOverrides,
-    replaceEqualDeep,
     valuesEqualForNoOp,
 } from '../utils/diff'
+import {
+    applyCollectionDiff,
+    computeCollectionDiff,
+    collectionEqual,
+    ownDocument,
+    replaceEqualCollection,
+} from './collection-record'
 
 // Module-level counter so each subscription instance gets a unique sync key,
 // even when multiple instances target the same collection path.
@@ -253,10 +256,11 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         prev: CollectionState<TData>,
         next: CollectionState<TData>
     ): boolean =>
-        // isActive is collection-specific (lazy loading); the rest of the
-        // observable no-op collapse is shared with documents.
         prev.isActive !== next.isActive ||
-        observableStateChanged(prev, next)
+        prev.isLoading !== next.isLoading ||
+        prev.isSynced !== next.isSynced ||
+        prev.error !== next.error ||
+        !collectionEqual(prev.data, next.data, valuesEqualForNoOp)
 
     // Makes the current state visible to getState()/getHandle(). Returns
     // whether anything observable changed.
@@ -332,14 +336,11 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // in localState survive into newLocalState. getMergedData() substitutes
         // display-override Timestamps at sentinel paths, which would erase the
         // sentinel from state.localState on the next update() call.
-        // applyDiff copies only the changed documents, so every untouched
-        // document keeps its identity for downstream memoization.
+        // Copy only changed documents, so every untouched document keeps its
+        // identity for downstream memoization.
         const rawBase = state.localState ?? state.syncState ?? {}
         const newLocalState = withDocIds(
-            applyDiff(
-                rawBase as FirestoreObject,
-                diff as WithFieldValue<DeepPartial<FirestoreObject>>
-            ) as Record<string, TData>
+            applyCollectionDiff(rawBase, diff)
         )
 
         // No-op collapse (§3): a write whose merged result equals the current
@@ -347,21 +348,15 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // autosave. rawBase and newLocalState are compared after id injection
         // so both carry ids; valuesEqualForNoOp closes the NaN /
         // explicit-undefined gaps that defeat a naive guard.
-        if (valuesEqualForNoOp(rawBase, newLocalState)) return
+        if (collectionEqual(rawBase, newLocalState, valuesEqualForNoOp)) return
 
         // Push undo eagerly against the pre-mutation snapshot. Cmd+Z within
         // the autosave window pops this entry, applies the inverse via
         // updateState, and the sync() no-op shortcut absorbs the resulting
         // same-as-syncState case without a Firestore write.
         if (undoOptions?.undoable !== false && onPushUndo) {
-            const undoDiff = computeDiff(
-                newLocalState as FirestoreObject,
-                rawBase as FirestoreObject
-            )
-            const redoDiff = computeDiff(
-                rawBase as FirestoreObject,
-                newLocalState as FirestoreObject
-            )
+            const undoDiff = computeCollectionDiff(newLocalState, rawBase)
+            const redoDiff = computeCollectionDiff(rawBase, newLocalState)
             onPushUndo(
                 () => updateState(undoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
                 () => updateState(redoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
@@ -431,18 +426,12 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // No-op collapse (§3): adding an id that already holds identical data
         // is a complete no-op. The returned id stays meaningful (the doc
         // exists with that data) but no write/undo/notify is produced.
-        if (valuesEqualForNoOp(currentData, newLocalState)) return id
+        if (collectionEqual(currentData, newLocalState, valuesEqualForNoOp)) return id
 
         // Push undo eagerly. Inverse diff deletes the just-added doc.
         if (undoOptions?.undoable !== false && onPushUndo) {
-            const undoDiff = computeDiff(
-                newLocalState as FirestoreObject,
-                currentData as FirestoreObject
-            )
-            const redoDiff = computeDiff(
-                currentData as FirestoreObject,
-                newLocalState as FirestoreObject
-            )
+            const undoDiff = computeCollectionDiff(newLocalState, currentData)
+            const redoDiff = computeCollectionDiff(currentData, newLocalState)
             onPushUndo(
                 () => updateState(undoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
                 () => updateState(redoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
@@ -466,21 +455,15 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         }
 
         const currentData = getMergedData()
-        if (!(id in currentData)) return
+        if (!Object.hasOwn(currentData, id)) return
 
         const newLocalState = { ...currentData }
         delete newLocalState[id]
 
         // Push undo eagerly. Inverse diff re-adds the removed doc.
         if (undoOptions?.undoable !== false && onPushUndo) {
-            const undoDiff = computeDiff(
-                newLocalState as FirestoreObject,
-                currentData as FirestoreObject
-            )
-            const redoDiff = computeDiff(
-                currentData as FirestoreObject,
-                newLocalState as FirestoreObject
-            )
+            const undoDiff = computeCollectionDiff(newLocalState, currentData)
+            const redoDiff = computeCollectionDiff(currentData, newLocalState)
             onPushUndo(
                 () => updateState(undoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
                 () => updateState(redoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
@@ -514,21 +497,23 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         const syncState = state.syncState
 
-        if (isDeepEqual(state.localState, syncState)) {
+        if (collectionEqual(state.localState, syncState, isDeepEqual)) {
             state.localState = undefined
             notify()
             return
         }
 
-        const diff = computeDiff(
-            syncState as FirestoreObject,
-            state.localState as FirestoreObject
-        )
+        const diff = computeCollectionDiff(syncState, state.localState)
 
         // Snapshot exactly what we're committing so the next snapshot's rebase
         // can recognize committed FieldValue sentinels and drop them. Captured
         // before the await because localState may be re-edited mid-flight.
-        const committing = deepClone(state.localState)
+        const committing = Object.fromEntries(
+            Object.entries(state.localState).map(([id, data]) => [
+                id,
+                deepClone(data),
+            ])
+        )
 
         try {
             const batch = writeBatch(firestore)
@@ -546,7 +531,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                     (docDiff as { isEqual: (v: unknown) => boolean }).isEqual(deleteFieldSentinel)
                 ) {
                     batch.delete(docRef)
-                } else if (!(docId in syncState)) {
+                } else if (!Object.hasOwn(syncState, docId)) {
                     // New document - use set to create it
                     batch.set(docRef, docDiff as Record<string, unknown>)
                 } else {
@@ -593,10 +578,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     }
 
     const handleSnapshot = (docs: Array<{ id: string; data: TData }>) => {
-        const snapshotState: Record<string, TData> = {}
-        for (const { id, data } of docs) {
-            snapshotState[id] = { ...data, id } as TData
-        }
+        const snapshotState = Object.fromEntries(
+            docs.map(({ id, data }) => [id, { ...data, id } as TData])
+        )
 
         // `prevSync` is the BASELINE: the server snapshot our pending local
         // edits are measured against. Advanced to `newSyncState` here, after
@@ -606,7 +590,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // Every snapshot delivers new objects for every document. Reuse each
         // object that is equal to the current view, so a snapshot that changes
         // one document (or confirms our own write) leaves the rest untouched.
-        const newSyncState = replaceEqualDeep(
+        const newSyncState = replaceEqualCollection(
             currentLocal ?? prevSync,
             snapshotState
         )
@@ -628,22 +612,23 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         if (currentLocal !== undefined && prevSync !== undefined) {
             // Field-level merge: re-derive the user's OWN edits relative to the
             // baseline and re-apply only those over the new server truth.
-            const userEdits = computeDiff(
-                prevSync as FirestoreObject,
-                currentLocal as FirestoreObject
-            )
+            const userEdits = computeCollectionDiff(prevSync, currentLocal)
             // Drop FieldValue sentinels we already committed: the server has
             // resolved them, so newSyncState is the truth. Without this a
             // sentinel never compares equal to its resolved value and would be
             // re-derived and re-written on every snapshot forever.
-            dropCommittedSentinels(
-                userEdits as Record<string, unknown>,
-                committed as Record<string, unknown> | undefined
-            )
-            const rebased = applyDiff(
-                newSyncState as FirestoreObject,
-                userEdits
-            ) as Record<string, TData>
+            for (const [docId, edits] of Object.entries(userEdits)) {
+                // Only document field diffs can contain committed sentinels;
+                // a top-level deleteField is a document deletion, not a map.
+                if (edits && Object.getPrototypeOf(edits) === Object.prototype) {
+                    dropCommittedSentinels(
+                        edits as Record<string, unknown>,
+                        ownDocument(committed, docId)
+                    )
+                    if (Object.keys(edits).length === 0) delete userEdits[docId]
+                }
+            }
+            const rebased = applyCollectionDiff(newSyncState, userEdits)
 
             // Deletes always win (Bug 2). A doc that existed in the baseline
             // but is gone from the server was deleted remotely → drop it and
@@ -651,17 +636,18 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // unconditional: classified against the baseline, not the rebased
             // result, so a stale local copy can't resurrect a deleted doc.
             const remotelyDeleted = Object.keys(prevSync).filter(
-                (docId) => !(docId in newSyncState) && docId in rebased
+                (docId) =>
+                    !Object.hasOwn(newSyncState, docId) &&
+                    Object.hasOwn(rebased, docId)
             )
             const withoutDeleted = remotelyDeleted.length
                 ? { ...rebased }
                 : rebased
             for (const docId of remotelyDeleted) delete withoutDeleted[docId]
 
-            // Re-add ids (applyDiff may have introduced docs from the snapshot
-            // and merged edits onto them), then keep the identity of every
+            // Re-add ids after applying the edits, then keep the identity of every
             // pending document the rebase left unchanged.
-            const rebasedLocalState = replaceEqualDeep(
+            const rebasedLocalState = replaceEqualCollection(
                 currentLocal,
                 withDocIds(withoutDeleted)
             )
@@ -669,7 +655,11 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // If the rebase leaves nothing that differs from the server, the
             // edits are fully absorbed → drop localState so isSynced flips back
             // to true and no redundant write is queued.
-            state.localState = isDeepEqual(rebasedLocalState, newSyncState)
+            state.localState = collectionEqual(
+                rebasedLocalState,
+                newSyncState,
+                isDeepEqual
+            )
                 ? undefined
                 : rebasedLocalState
         }

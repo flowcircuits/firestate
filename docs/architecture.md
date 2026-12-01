@@ -365,3 +365,13 @@ newest to oldest; redo applies them from oldest to newest.
 
 Undo state is local to the current store/client. It does not sync through
 Firestore.
+
+### Collection document IDs
+
+Collection records treat document IDs as own keys, including names inherited from
+`Object.prototype` such as `constructor`, `toString`, and `__proto__`. The latter
+is stored as an enumerable data property, never as the record's prototype.
+Collection-level diff, replay, and snapshot sharing operate on this ID layer
+separately from the recursive document-field helpers. New IDs use batch `set`,
+existing IDs use `update`, and remote deletes win over pending local edits for
+these IDs just as they do for any other document.
