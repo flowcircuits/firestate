@@ -218,6 +218,10 @@ Preserve these unless the task explicitly changes them.
   the baseline advances. Untouched fields follow the server; the client's own
   edits survive; same-field concurrent edits stay last-write-wins (local edit
   preserved and re-sent). Do not gate this rebase on `waitingForUpdate`.
+- An empty map at a field path is a value, not an empty diff. Preserve
+  non-map → `{}` changes through diffing, committed-sentinel cleanup, and
+  write flattening so an unrelated acknowledgement cannot discard an unsent
+  empty-map edit (HSF-2650). Only prune branches emptied by sentinel cleanup.
 - State is structurally shared and immutable. Mutations copy only the changed
   path (`applyDiff`), snapshots reuse every equal document and nested object of
   the current view (`replaceEqualDeep`), and the rebase does the same against

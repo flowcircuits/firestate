@@ -36,11 +36,15 @@ import { defineCollection, defineDocument } from '../registry/schema'
 import { createStore, type FirestateStore } from '../core/store'
 
 interface Doc {
+    tag?: string
+    box?: Record<string, number> | null
     field1?: string
     field2?: string
 }
 
 interface Item {
+    tag?: string
+    box?: Record<string, number> | null
     id?: string
     name?: string
     v?: number
@@ -83,6 +87,83 @@ describe('optimistic conflict resolution', () => {
         sub.load()
         return sub
     }
+
+    describe('pending empty-map edits (HSF-2650)', () => {
+        it.each(['document', 'collection'] as const)(
+            '%s keeps an unsent empty map through an unrelated acknowledgement',
+            async (kind) => {
+                const { sub, snapshot, update, data } = (() => {
+                    if (kind === 'document') {
+                        const sub = makeDoc()
+                        return {
+                            sub,
+                            snapshot: (data: Doc) => h.fireDocConfirmed(data),
+                            update: (diff: Doc) => sub.getHandle().update(diff),
+                            data: () => sub.getState().data,
+                        }
+                    }
+                    const sub = makeColl()
+                    return {
+                        sub,
+                        snapshot: (data: Doc) =>
+                            h.fireCollectionSnapshot({ A: data }),
+                        update: (diff: Doc) =>
+                            sub.getHandle().update({ A: diff }),
+                        data: () => sub.getState().data.A,
+                    }
+                })()
+                const writeArgs = () => {
+                    expect(h.pendingCommits()).toHaveLength(1)
+                    const commit = h.pendingCommits()[0]!
+                    expect(commit.kind).toBe(
+                        kind === 'document' ? 'update' : 'batch'
+                    )
+                    if (kind === 'collection') {
+                        expect(commit.ops).toHaveLength(1)
+                        expect(commit.ops![0]!.type).toBe('update')
+                    }
+                    return kind === 'document'
+                        ? commit.fieldArgs
+                        : commit.ops![0]!.fieldArgs
+                }
+
+                snapshot({ tag: 't0', box: { w: 1 } })
+                update({ tag: 't1' })
+                const first = sub.sync()
+                await h.flushMicrotasks()
+                expect(writeArgs()).toEqual([new FieldPath('tag'), 't1'])
+
+                // A collaborator changes box while the unrelated write is in flight.
+                snapshot({ tag: 't0', box: null })
+                update({ box: {} })
+                expect(data()?.box).toEqual({})
+                expect(data()?.tag).toBe('t1')
+                expect(sub.getState().isSynced).toBe(false)
+
+                h.resolveNextCommit()
+                await first
+                await h.flushMicrotasks()
+                snapshot({ tag: 't1', box: null })
+                expect(data()?.box).toEqual({})
+                expect(data()?.tag).toBe('t1')
+                expect(sub.getState().isSynced).toBe(false)
+
+                // The retained edit must actually reach Firestore, not just stay local.
+                const second = sub.sync()
+                await h.flushMicrotasks()
+                expect(writeArgs()).toEqual([new FieldPath('box'), {}])
+                expect(sub.getState().isSynced).toBe(false)
+                h.resolveNextCommit()
+                await second
+                await h.flushMicrotasks()
+                snapshot({ tag: 't1', box: {} })
+                expect(data()?.box).toEqual({})
+                expect(data()?.tag).toBe('t1')
+                expect(sub.getState().isSynced).toBe(true)
+                sub.stop()
+            }
+        )
+    })
 
     describe('field-level merge', () => {
         it('preserves a concurrent remote edit by writing only the locally-edited field', async () => {
