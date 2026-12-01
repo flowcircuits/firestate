@@ -130,8 +130,8 @@ interface CollectionInternalState<T extends FirestoreObject> {
     committedWrite: Record<string, T> | undefined
     /**
      * Frozen display values for `serverTimestamp()` sentinels currently
-     * sitting in `localState`. Keyed by dotted path (e.g.
-     * `"<docId>.updatedAt"`). See document.ts for the full contract.
+     * sitting in `localState`. Keyed by JSON-encoded path segments (including
+     * the literal doc ID). See document.ts for the full contract.
      */
     displayOverrides: Map<string, unknown>
 }

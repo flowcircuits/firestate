@@ -98,8 +98,8 @@ interface DocumentInternalState<T extends FirestoreObject> {
     isSetOperation: boolean
     /**
      * Frozen display values for `serverTimestamp()` sentinels currently
-     * sitting in `localState`. Keyed by dotted path. Captured at the
-     * moment a sentinel first appears, dropped when the sentinel leaves
+     * sitting in `localState`. Keyed by JSON-encoded path segments. Captured
+     * at the moment a sentinel first appears, dropped when the sentinel leaves
      * `localState` (sync ack or overwrite). Substituted into the merged
      * view by `getMergedData` so consumers always see a renderable
      * `Timestamp`, never a raw FieldValue, while the write is in flight.
