@@ -5,8 +5,7 @@ import {
     Timestamp,
     WithFieldValue,
 } from 'firebase/firestore'
-import type { DeepPartial, FirestoreObject, UpdateDiff } from '../types'
-import { isReplaceField, replaceField, replaceFieldValue } from './replace-field'
+import type { DeepPartial, FirestoreObject } from '../types'
 
 /**
  * Check if a value is a plain object (not array, null, or special Firestore type)
@@ -205,8 +204,9 @@ export const computeDiff = <T extends FirestoreObject>(
         }
 
         // Nested objects get recursive diff. A map that replaces a value of
-        // another type (absent, null, a primitive, an array) and has no keys to
-        // diff is written whole, so an empty map reaches the server.
+        // another type (absent, null, a primitive, an array) is diffed against
+        // an empty map, and written whole as `{}` when it has no keys, so an
+        // empty map reaches the server.
         if (isPlainObject(toValue)) {
             if (!isDeepEqual(fromValue, toValue)) {
                 const nestedDiff = computeDiff(
@@ -321,18 +321,6 @@ export const applyDiffMutable = (
     for (const key of Object.keys(diff)) {
         const value = (diff as Record<string, unknown>)[key]
 
-        // `replaceField(value)` sets the whole value; see applyDiff.
-        if (isReplaceField(value)) {
-            if (isDeleteField(replaceFieldValue(value))) {
-                delete (target as Record<string, unknown>)[key]
-            } else {
-                ;(target as Record<string, unknown>)[key] = toStateValue(
-                    replaceFieldValue(value)
-                )
-            }
-            continue
-        }
-
         // Firestore opaque values: FieldValue sentinels and value types.
         if (isFirestoreOpaque(value)) {
             // `deleteField()` is structural — actually drop the key from
@@ -370,10 +358,8 @@ export const applyDiffMutable = (
             continue
         }
 
-        // Arrays are normalized like a replacement; primitives are set as is.
-        ;(target as Record<string, unknown>)[key] = Array.isArray(value)
-            ? toStateValue(value)
-            : value
+        // Handle primitives and arrays
+        ;(target as Record<string, unknown>)[key] = value
     }
 }
 
@@ -394,10 +380,6 @@ export const deepClone = <T>(value: T): T => {
 
     if (isFirestoreOpaque(value)) {
         return value
-    }
-
-    if (isReplaceField(value)) {
-        return replaceField(deepClone(replaceFieldValue(value))) as T
     }
 
     if (Array.isArray(value)) {
@@ -455,20 +437,9 @@ export const flattenDiff = (
         const value = diff[key]
         const path = prefix ? `${prefix}.${key}` : key
 
-        // A `replaceField` value is written whole at its path, which is how
-        // Firestore's update replaces a map.
-        if (isReplaceField(value)) {
-            result[path] = toStateValue(replaceFieldValue(value))
-            continue
-        }
-
-        // Arrays are written whole, without any marker inside them.
-        // FieldValue sentinels and Firestore value types are kept verbatim.
-        if (Array.isArray(value)) {
-            result[path] = toStateValue(value)
-            continue
-        }
-        if (isFirestoreOpaque(value)) {
+        // Arrays, FieldValue sentinels, and Firestore value types are
+        // opaque from flatten's perspective — kept at the path verbatim.
+        if (Array.isArray(value) || isFirestoreOpaque(value)) {
             result[path] = value
             continue
         }
@@ -520,23 +491,9 @@ export const flattenDiffToFieldPaths = (
         const value = diff[key]
         const segments = [...prefix, key]
 
-        // A `replaceField` value is written whole at its path; see flattenDiff.
-        if (isReplaceField(value)) {
-            result.push({
-                segments,
-                value: toStateValue(replaceFieldValue(value)),
-            })
-            continue
-        }
-
-        // Arrays are written whole, without any marker inside them; see
-        // flattenDiff. FieldValue sentinels and Firestore value types are
-        // kept verbatim.
-        if (Array.isArray(value)) {
-            result.push({ segments, value: toStateValue(value) })
-            continue
-        }
-        if (isFirestoreOpaque(value)) {
+        // Arrays, FieldValue sentinels, and Firestore value types are
+        // opaque from flatten's perspective — kept at the path verbatim.
+        if (Array.isArray(value) || isFirestoreOpaque(value)) {
             result.push({ segments, value })
             continue
         }
@@ -572,44 +529,29 @@ export const diffToFieldPathArgs = (
     ])
 
 /**
- * Merge two diffs together, with the second taking precedence.
- *
- * Applying the result equals applying `first`, then `second`. A
- * `replaceField` in `second` replaces whatever `first` set at that path. A
- * nested diff in `second` after a `replaceField` in `first` is applied to the
- * replacement.
+ * Merge two diffs together, with the second taking precedence
  */
 export const mergeDiffs = <T extends FirestoreObject>(
-    first: UpdateDiff<T>,
-    second: UpdateDiff<T>
-): UpdateDiff<T> => {
+    first: WithFieldValue<DeepPartial<T>>,
+    second: WithFieldValue<DeepPartial<T>>
+): WithFieldValue<DeepPartial<T>> => {
     const result = deepClone(first) as Record<string, unknown>
 
     for (const key of Object.keys(second)) {
         const firstValue = result[key]
         const secondValue = (second as Record<string, unknown>)[key]
 
-        if (isReplaceField(firstValue) && isPlainObject(secondValue)) {
-            // Resolve the replacement as applyDiff would (nested markers
-            // unwrapped) before the later diff is applied to it.
-            const replacement = toStateValue(replaceFieldValue(firstValue))
-            result[key] = replaceField(
-                applyDiff(
-                    (isPlainObject(replacement) ? replacement : {}) as FirestoreObject,
-                    secondValue as UpdateDiff<FirestoreObject>
-                )
-            )
-        } else if (isPlainObject(firstValue) && isPlainObject(secondValue)) {
+        if (isPlainObject(firstValue) && isPlainObject(secondValue)) {
             result[key] = mergeDiffs(
-                firstValue as UpdateDiff<FirestoreObject>,
-                secondValue as UpdateDiff<FirestoreObject>
+                firstValue as WithFieldValue<DeepPartial<FirestoreObject>>,
+                secondValue as WithFieldValue<DeepPartial<FirestoreObject>>
             )
         } else {
             result[key] = secondValue
         }
     }
 
-    return result as UpdateDiff<T>
+    return result as WithFieldValue<DeepPartial<T>>
 }
 
 /**
@@ -633,16 +575,13 @@ export const mergeDiffs = <T extends FirestoreObject>(
  */
 export const applyDiff = <T extends FirestoreObject>(
     state: T,
-    diff: UpdateDiff<T>
+    diff: WithFieldValue<DeepPartial<T>>
 ): T => {
     const source = state as Record<string, unknown>
     let result: Record<string, unknown> | undefined
 
     for (const key of Object.keys(diff)) {
-        const diffValue = (diff as Record<string, unknown>)[key]
-        // `replaceField(value)` sets `value` whole instead of merging it.
-        const isReplace = isReplaceField(diffValue)
-        const value = isReplace ? replaceFieldValue(diffValue) : diffValue
+        const value = (diff as Record<string, unknown>)[key]
         const current = source[key]
 
         // `deleteField()` drops the key; see applyDiffMutable.
@@ -654,19 +593,20 @@ export const applyDiff = <T extends FirestoreObject>(
             continue
         }
 
-        // A replacement or an array is normalized (see toStateValue) and
-        // keeps every current subtree it equals. Plain objects merge
-        // recursively onto the current plain value (or a new one). Opaque
-        // values and primitives replace by reference.
-        const next =
-            isReplace || Array.isArray(value)
-                ? replaceEqualDeep(current, toStateValue(value))
-                : isPlainObject(value)
-                  ? applyDiff(
-                        (isPlainObject(current) ? current : {}) as FirestoreObject,
-                        value as UpdateDiff<FirestoreObject>
-                    )
-                  : value
+        // Opaque values and primitives replace by reference; plain objects
+        // merge recursively onto the current plain value (or a new one). An
+        // array keeps the current one when equal, otherwise it is copied so
+        // the caller's array never becomes (frozen) state.
+        const next = isPlainObject(value)
+            ? applyDiff(
+                  (isPlainObject(current) ? current : {}) as FirestoreObject,
+                  value as WithFieldValue<DeepPartial<FirestoreObject>>
+              )
+            : Array.isArray(value)
+              ? isDeepEqual(current, value)
+                  ? current
+                  : deepClone(value)
+              : value
 
         if (!(key in source) || !Object.is(next, current)) {
             result ??= { ...source }
@@ -678,18 +618,52 @@ export const applyDiff = <T extends FirestoreObject>(
 }
 
 /**
- * A caller's whole value (a replacement, or an array) as state. Every
- * `replaceField` marker in it is unwrapped, at any depth and inside arrays,
- * so none reaches state or Firestore. Plain objects and arrays are copied, so
- * the caller's objects never become (frozen) state, and in a plain object a
- * `deleteField()` drops its key. Opaque values are kept by reference.
+ * Return `state` with the value at `path` replaced by `value`, instead of
+ * merged into as {@link applyDiff} does: keys the current value has and
+ * `value` lacks are gone. Only the maps along `path` are copied, and a missing
+ * or non-map one becomes a new map, as in `applyDiff`. `deleteField()` as the
+ * whole value removes the field.
+ *
+ * The value is copied (`deleteField()` inside it drops its key), so the
+ * caller's objects never become (frozen) state, and every subtree equal to
+ * the current one keeps its identity. Firestore values are kept by reference.
+ *
+ * This builds local state only. The sync writes `computeDiff(syncState,
+ * localState)`, so each removed key goes out as a `deleteField()` leaf.
  */
-const toStateValue = (value: unknown): unknown => {
-    if (isReplaceField(value)) return toStateValue(replaceFieldValue(value))
-    if (Array.isArray(value)) return value.map(toStateValue)
-    if (isPlainObject(value))
-        return applyDiff({}, value as UpdateDiff<FirestoreObject>)
-    return value
+export const replaceAtPath = <T extends FirestoreObject>(
+    state: T,
+    path: readonly string[],
+    value: unknown
+): T => {
+    const [key, ...rest] = path
+    if (key === undefined) return state
+    const source = state as Record<string, unknown>
+    const current = source[key]
+
+    if (rest.length === 0 && isDeleteField(value)) {
+        if (!(key in source)) return state
+        const remaining = { ...source }
+        delete remaining[key]
+        return remaining as T
+    }
+
+    const next =
+        rest.length > 0
+            ? replaceAtPath(
+                  (isPlainObject(current) ? current : {}) as FirestoreObject,
+                  rest,
+                  value
+              )
+            : replaceEqualDeep(
+                  current,
+                  isPlainObject(value)
+                      ? applyDiff({}, value as FirestoreObject)
+                      : deepClone(value)
+              )
+
+    if (key in source && Object.is(next, current)) return state
+    return { ...source, [key]: next } as T
 }
 
 /**
@@ -785,7 +759,7 @@ const freezeDeep = (value: unknown): void => {
  */
 export const computeUndoDiff = <T extends FirestoreObject>(
     startState: T,
-    diff: UpdateDiff<T>
+    diff: WithFieldValue<DeepPartial<T>>
 ): WithFieldValue<DeepPartial<T>> => {
     const endState = applyDiff(startState, diff)
     return computeDiff(endState, startState)
@@ -813,8 +787,6 @@ export const diffContainsPath = (
     let current: unknown = diff
 
     for (const part of parts) {
-        // A path below a `replaceField` reads the replacement.
-        if (isReplaceField(current)) current = replaceFieldValue(current)
         if (current === null || typeof current !== 'object') {
             return false
         }
@@ -849,8 +821,6 @@ export const extractDiffValue = (
     let current: unknown = diff
 
     for (const part of parts) {
-        // A path below a `replaceField` reads the replacement.
-        if (isReplaceField(current)) current = replaceFieldValue(current)
         if (current === null || typeof current !== 'object') {
             return undefined
         }

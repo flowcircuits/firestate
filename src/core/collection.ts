@@ -6,6 +6,7 @@ import {
     writeBatch,
     deleteField,
     type FieldPath,
+    WithFieldValue,
     QueryConstraint,
     type CollectionReference,
     type Query,
@@ -14,10 +15,10 @@ import type {
     CollectionDefinition,
     CollectionHandle,
     CollectionState,
+    DeepPartial,
     FirestoreObject,
     Subscriber,
     Unsubscribe,
-    UpdateDiff,
     UpdateOptions,
 } from '../types'
 import type { FirestateStore } from './store'
@@ -33,9 +34,11 @@ import {
     isDeepEqual,
     observableStateChanged,
     reconcileDisplayOverrides,
+    replaceAtPath,
     replaceEqualDeep,
     valuesEqualForNoOp,
 } from '../utils/diff'
+import { assertFieldPath } from '../utils/field-path'
 
 // Module-level counter so each subscription instance gets a unique sync key,
 // even when multiple instances target the same collection path.
@@ -317,13 +320,22 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         }
     }
 
-    const updateState = (
-        diff: UpdateDiff<Record<string, TData>>,
-        undoOptions: UpdateOptions = {}
+    /**
+     * Apply a partial edit (`update`, `replaceAt`) to local state: `edit`
+     * builds the next local state from the current one, or returns
+     * `undefined` to ignore the call. Records undo, then notifies and
+     * schedules the autosave.
+     */
+    const editState = (
+        method: 'update' | 'replaceAt',
+        edit: (
+            base: Record<string, TData>
+        ) => Record<string, TData> | undefined,
+        undoOptions: UpdateOptions
     ) => {
         if (isReadOnly) return
         if (state.syncState === undefined) {
-            warnNoSnapshot('update')
+            warnNoSnapshot(method)
             return
         }
 
@@ -331,15 +343,12 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // in localState survive into newLocalState. getMergedData() substitutes
         // display-override Timestamps at sentinel paths, which would erase the
         // sentinel from state.localState on the next update() call.
-        // applyDiff copies only the changed documents, so every untouched
+        // The edit copies only the changed documents, so every untouched
         // document keeps its identity for downstream memoization.
         const rawBase = state.localState ?? state.syncState ?? {}
-        const newLocalState = withDocIds(
-            applyDiff(
-                rawBase as FirestoreObject,
-                diff as UpdateDiff<FirestoreObject>
-            ) as Record<string, TData>
-        )
+        const edited = edit(rawBase)
+        if (edited === undefined) return
+        const newLocalState = withDocIds(edited)
 
         // No-op collapse (§3): a write whose merged result equals the current
         // view produces NO new state identity, undo entry, notify, or
@@ -362,8 +371,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 newLocalState as FirestoreObject
             )
             onPushUndo(
-                () => updateState(undoDiff as UpdateDiff<Record<string, TData>>, { undoable: false }),
-                () => updateState(redoDiff as UpdateDiff<Record<string, TData>>, { undoable: false }),
+                () => updateState(undoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
+                () => updateState(redoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
                 undoOptions
             )
         }
@@ -372,6 +381,48 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         notify()
         scheduleAutosave()
+    }
+
+    const updateState = (
+        diff: WithFieldValue<DeepPartial<Record<string, TData>>>,
+        undoOptions: UpdateOptions = {}
+    ) =>
+        editState(
+            'update',
+            (base) =>
+                applyDiff(
+                    base as FirestoreObject,
+                    diff as WithFieldValue<DeepPartial<FirestoreObject>>
+                ) as Record<string, TData>,
+            undoOptions
+        )
+
+    // Replaces the field in local state only; see document.ts. Unlike
+    // update(), it never creates a document: add() does, with validation.
+    const replaceAt = (
+        path: readonly string[],
+        value: unknown,
+        undoOptions: UpdateOptions = {}
+    ) => {
+        if (isReadOnly) return
+        assertFieldPath(path, 2)
+        const docId = path[0]!
+        editState(
+            'replaceAt',
+            (base) => {
+                if (base[docId] === undefined) {
+                    if (process.env.NODE_ENV !== 'production') {
+                        console.warn(
+                            `[firestate] replaceAt() on ${collectionPath}/${docId} was ignored: the collection has no such document. ` +
+                                `Use add() to create it.`
+                        )
+                    }
+                    return undefined
+                }
+                return replaceAtPath(base, path, value)
+            },
+            undoOptions
+        )
     }
 
     // Overloaded: callers can pass (id, data, opts) or (data, opts). The
@@ -443,8 +494,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 newLocalState as FirestoreObject
             )
             onPushUndo(
-                () => updateState(undoDiff as UpdateDiff<Record<string, TData>>, { undoable: false }),
-                () => updateState(redoDiff as UpdateDiff<Record<string, TData>>, { undoable: false }),
+                () => updateState(undoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
+                () => updateState(redoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
                 undoOptions
             )
         }
@@ -481,8 +532,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 newLocalState as FirestoreObject
             )
             onPushUndo(
-                () => updateState(undoDiff as UpdateDiff<Record<string, TData>>, { undoable: false }),
-                () => updateState(redoDiff as UpdateDiff<Record<string, TData>>, { undoable: false }),
+                () => updateState(undoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
+                () => updateState(redoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
                 undoOptions
             )
         }
@@ -788,6 +839,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const buildHandle = (): CollectionHandle<TData> => ({
         data: getMergedData(),
         update: updateState,
+        replaceAt: replaceAt as CollectionHandle<TData>['replaceAt'],
         add: addDocument,
         remove: removeDocument,
         isLoaded: state.isActive && !state.isLoading,

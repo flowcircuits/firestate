@@ -188,6 +188,7 @@ const readOnlyDocumentHandle = <T extends FirestoreObject>(
 ): DocumentHandle<T> => ({
     ...handle,
     update: noop,
+    replaceAt: noop,
     set: noop,
     delete: noop,
     sync: asyncNoop,
@@ -198,6 +199,7 @@ const readOnlyCollectionHandle = <T extends FirestoreObject>(
 ): CollectionHandle<T> => ({
     ...handle,
     update: noop,
+    replaceAt: noop,
     add: noopAdd,
     remove: noop,
     sync: asyncNoop,

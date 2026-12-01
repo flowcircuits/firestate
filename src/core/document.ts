@@ -7,15 +7,16 @@ import {
     deleteDoc,
     DocumentReference,
     type FieldPath,
+    WithFieldValue,
 } from 'firebase/firestore'
 import type {
+    DeepPartial,
     DocumentDefinition,
     DocumentHandle,
     DocumentState,
     FirestoreObject,
     Subscriber,
     Unsubscribe,
-    UpdateDiff,
     UpdateOptions,
 } from '../types'
 import type { FirestateStore } from './store'
@@ -31,9 +32,11 @@ import {
     isDeepEqual,
     observableStateChanged,
     reconcileDisplayOverrides,
+    replaceAtPath,
     replaceEqualDeep,
     valuesEqualForNoOp,
 } from '../utils/diff'
+import { assertFieldPath } from '../utils/field-path'
 
 // Module-level counter so each subscription instance gets a unique sync key,
 // even when multiple instances target the same document path.
@@ -293,9 +296,15 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         if (publishState()) snapshotBatcher.publishSnapshot(notifySubscribers)
     }
 
-    const updateState = (
-        diff: UpdateDiff<TData>,
-        undoOptions: UpdateOptions = {}
+    /**
+     * Apply a partial edit (`update`, `replaceAt`) to local state: `edit`
+     * builds the next local state from the current one. Records undo, then
+     * notifies and schedules the autosave.
+     */
+    const editState = (
+        method: 'update' | 'replaceAt',
+        edit: (base: TData) => TData,
+        undoOptions: UpdateOptions
     ) => {
         if (isReadOnly) return
 
@@ -303,9 +312,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         if (!currentData) {
             if (process.env.NODE_ENV !== 'production') {
                 console.warn(
-                    `[firestate] update() on ${collectionPath}/${documentId} was ignored: there is no current data to diff against. ` +
+                    `[firestate] ${method}() on ${collectionPath}/${documentId} was ignored: there is no current data to diff against. ` +
                         `This happens when the document is still loading, has been deleted, or doesn't exist yet. ` +
-                        `Use set() to create the document, or gate update calls on a non-undefined data value.`
+                        `Use set() to create the document, or gate ${method} calls on a non-undefined data value.`
                 )
             }
             return
@@ -315,10 +324,10 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // in localState survive into newLocalState. getMergedData() substitutes
         // display-override Timestamps at sentinel paths, which would erase the
         // sentinel from state.localState on the next update() call.
-        // applyDiff copies only the changed path, so untouched nested
+        // The edit copies only the changed path, so untouched nested
         // objects keep their identity for downstream memoization.
         const rawBase = (state.localState ?? state.syncState) as TData
-        const newLocalState = applyDiff(rawBase, diff)
+        const newLocalState = edit(rawBase)
 
         // No-op collapse (§3): a write whose merged result equals the current
         // view must produce NO new state identity, undo entry, notify, or
@@ -344,8 +353,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 newLocalState as FirestoreObject
             )
             onPushUndo(
-                () => updateState(undoDiff as UpdateDiff<TData>, { undoable: false }),
-                () => updateState(redoDiff as UpdateDiff<TData>, { undoable: false }),
+                () => updateState(undoDiff as WithFieldValue<DeepPartial<TData>>, { undoable: false }),
+                () => updateState(redoDiff as WithFieldValue<DeepPartial<TData>>, { undoable: false }),
                 undoOptions
             )
         }
@@ -355,6 +364,28 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
 
         notify()
         scheduleAutosave()
+    }
+
+    const updateState = (
+        diff: WithFieldValue<DeepPartial<TData>>,
+        undoOptions: UpdateOptions = {}
+    ) => editState('update', (base) => applyDiff(base, diff), undoOptions)
+
+    // Replaces the field in local state only. The sync still writes
+    // computeDiff(syncState, localState), so each key the replacement drops
+    // goes out as a deleteField() leaf and no other field is written.
+    const replaceAt = (
+        path: readonly string[],
+        value: unknown,
+        undoOptions: UpdateOptions = {}
+    ) => {
+        if (isReadOnly) return
+        assertFieldPath(path, 1)
+        editState(
+            'replaceAt',
+            (base) => replaceAtPath(base, path, value),
+            undoOptions
+        )
     }
 
     const setData = (data: TData, undoOptions: UpdateOptions = {}) => {
@@ -767,6 +798,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     const buildHandle = (): DocumentHandle<TData> => ({
         data: getMergedData(),
         update: updateState,
+        replaceAt: replaceAt as DocumentHandle<TData>['replaceAt'],
         set: setData,
         delete: deleteDocument,
         isLoaded: !state.isLoading,

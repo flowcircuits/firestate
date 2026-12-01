@@ -27,11 +27,11 @@ import {
     computeUndoDiff,
     dropCommittedSentinels,
     freezeDeepInDevelopment,
+    replaceAtPath,
     replaceEqualDeep,
     valuesEqualForNoOp,
 } from './diff'
-import { isReplaceField, replaceField, replaceFieldValue } from './replace-field'
-import type { FirestoreObject, UpdateDiff } from '../types'
+import type { FirestoreObject } from '../types'
 
 describe('diff utilities', () => {
     describe('isDeepEqual', () => {
@@ -935,355 +935,167 @@ describe('diff utilities', () => {
     })
 })
 
-describe('replaceField', () => {
-    type Load =
-        | { method: 'DENSITY'; density: number }
-        | { method: 'POWER'; power: number; tags?: string[]; at?: unknown }
-    interface Stored {
-        name: string
-        load?: Load
-        other?: { kept: boolean }
-    }
-    type Infiltration =
-        | { method: 'ACH'; ach: number }
-        | { method: 'FLOW_RATE'; flowRate: number }
-    type Requirements = Record<
-        'COOLING' | 'HEATING',
-        { infiltration?: Infiltration }
-    >
-
-    const stored: Stored = {
+describe('replaceAtPath', () => {
+    const state = {
         name: 'Office',
-        load: { method: 'DENSITY', density: 2 },
-        other: { kept: true },
+        load: { method: 'DENSITY', density: 2 } as FirestoreObject,
+        requirements: {
+            COOLING: { infiltration: { method: 'ACH', ach: 0.5 } },
+            HEATING: { infiltration: { method: 'ACH', ach: 1 } },
+        },
     }
 
-    describe('applyDiff', () => {
-        it('replaces the field instead of merging into it', () => {
-            const result = applyDiff(stored, {
-                load: replaceField({ method: 'POWER', power: 300 }),
-            })
-
-            expect(result).toEqual({
-                name: 'Office',
-                load: { method: 'POWER', power: 300 },
-                other: { kept: true },
-            })
-            expect(result.other).toBe(stored.other)
+    it('replaces the value instead of merging into it', () => {
+        const result = replaceAtPath(state, ['load'], {
+            method: 'POWER',
+            power: 300,
         })
 
-        it('replaces a field at any depth and leaves its siblings', () => {
-            const state: { requirements: Requirements } = {
-                requirements: {
-                    COOLING: { infiltration: { method: 'ACH', ach: 0.5 } },
-                    HEATING: { infiltration: { method: 'ACH', ach: 1 } },
-                },
-            }
-
-            const result = applyDiff(state, {
-                requirements: {
-                    COOLING: {
-                        infiltration: replaceField({
-                            method: 'FLOW_RATE',
-                            flowRate: 50,
-                        }),
-                    },
-                },
-            })
-
-            expect(result.requirements).toEqual({
-                COOLING: { infiltration: { method: 'FLOW_RATE', flowRate: 50 } },
-                HEATING: { infiltration: { method: 'ACH', ach: 1 } },
-            })
-            expect(result.requirements.HEATING).toBe(state.requirements.HEATING)
-        })
-
-        it('keeps the current value when the replacement equals it', () => {
-            const result = applyDiff(stored, {
-                load: replaceField({ method: 'DENSITY', density: 2 }),
-            })
-
-            expect(result).toBe(stored)
-        })
-
-        it('copies the replacement so the caller keeps ownership of it', () => {
-            const replacement: Load = { method: 'POWER', power: 300, tags: ['a'] }
-            const result = applyDiff(stored, { load: replaceField(replacement) })
-
-            expect(result.load).toEqual(replacement)
-            expect(result.load).not.toBe(replacement)
-            expect(result.load?.method === 'POWER' && result.load.tags).not.toBe(
-                replacement.tags
-            )
-        })
-
-        it('drops a deleteField() key and unwraps a nested marker in the replacement', () => {
-            const result = applyDiff<FirestoreObject>(
-                { a: { x: 1 } },
-                {
-                    a: replaceField({
-                        y: 2,
-                        z: deleteField(),
-                        nested: replaceField({ k: 1 }),
-                    }),
-                }
-            )
-
-            expect(result).toEqual({ a: { y: 2, nested: { k: 1 } } })
-        })
-
-        it('deletes the field for replaceField(deleteField())', () => {
-            const result = applyDiff<FirestoreObject>(stored, {
-                load: replaceField(deleteField()),
-            })
-
-            expect(result).toEqual({ name: 'Office', other: { kept: true } })
-        })
-
-        it('keeps a serverTimestamp() in the replacement by reference', () => {
-            const sentinel = serverTimestamp()
-            const result = applyDiff(stored, {
-                load: replaceField({ method: 'POWER', power: 1, at: sentinel }),
-            })
-
-            expect(result.load?.method === 'POWER' && result.load.at).toBe(
-                sentinel
-            )
-        })
-    })
-
-    describe('empty maps', () => {
-        it('computeDiff writes an empty map that replaces another value', () => {
-            expect(computeDiff({ obj: null }, { obj: {} })).toEqual({ obj: {} })
-            expect(
-                computeDiff<FirestoreObject>(
-                    { obj: { old: 1 } },
-                    { obj: { empty: {} } }
-                )
-            ).toEqual({ obj: { empty: {}, old: deleteField() } })
-        })
-
-        it('computeDiff writes no map for an explicit undefined key', () => {
-            expect(
-                computeDiff<FirestoreObject>(
-                    { obj: { a: 1 } },
-                    { obj: { a: 1, b: undefined } }
-                )
-            ).toEqual({})
-        })
-
-        it('flattening keeps an empty map as a value', () => {
-            expect(flattenDiff({ obj: {}, a: { b: {} } })).toEqual({
-                obj: {},
-                'a.b': {},
-            })
-            expect(flattenDiffToFieldPaths({ obj: {} })).toEqual([
-                { segments: ['obj'], value: {} },
-            ])
-        })
-    })
-
-    describe('markers inside arrays', () => {
-        /** Whether a ReplaceField instance is anywhere in `value`. */
-        const hasMarker = (value: unknown): boolean =>
-            isReplaceField(value) ||
-            (Array.isArray(value) && value.some(hasMarker)) ||
-            (typeof value === 'object' &&
-                value !== null &&
-                Object.getPrototypeOf(value) === Object.prototype &&
-                Object.values(value).some(hasMarker))
-
-        const rows = [
-            { x: replaceField(2) },
-            replaceField({ x: 3 }),
-            [replaceField({ y: 4 })],
-        ]
-        const unwrapped = [{ x: 2 }, { x: 3 }, [{ y: 4 }]]
-
-        it('applyDiff unwraps them, also inside a replacement', () => {
-            const result = applyDiff<FirestoreObject>(
-                {},
-                { rows, obj: replaceField({ rows }) }
-            )
-
-            expect(result).toEqual({ rows: unwrapped, obj: { rows: unwrapped } })
-            expect(hasMarker(result)).toBe(false)
-        })
-
-        it('applyDiffMutable unwraps them', () => {
-            const target: FirestoreObject = {}
-            applyDiffMutable(target, { rows })
-
-            expect(target).toEqual({ rows: unwrapped })
-            expect(hasMarker(target)).toBe(false)
-        })
-
-        it('flattening unwraps them', () => {
-            expect(flattenDiff({ rows })).toEqual({ rows: unwrapped })
-            expect(flattenDiffToFieldPaths({ a: { rows } })).toEqual([
-                { segments: ['a', 'rows'], value: unwrapped },
-            ])
-        })
-    })
-
-    it('applyDiffMutable replaces the field', () => {
-        const target = deepClone(stored)
-        applyDiffMutable(target, {
-            load: replaceField({ method: 'POWER', power: 300 }),
-            other: replaceField<FirestoreObject>(deleteField()),
-        })
-
-        expect(target).toEqual({
-            name: 'Office',
+        expect(result).toEqual({
+            ...state,
             load: { method: 'POWER', power: 300 },
         })
+        expect(result.requirements).toBe(state.requirements)
+        expect(state.load).toEqual({ method: 'DENSITY', density: 2 })
     })
 
-    it('makes computeDiff write a deleteField() for each removed key only', () => {
-        const next = applyDiff(stored, {
-            load: replaceField({ method: 'POWER', power: 300 }),
-        })
-
-        const write = computeDiff(stored, next)
-
-        expect(write).toEqual({
-            load: { method: 'POWER', power: 300, density: deleteField() },
-        })
-        expect(flattenDiffToFieldPaths(write)).toEqual([
-            { segments: ['load', 'method'], value: 'POWER' },
-            { segments: ['load', 'power'], value: 300 },
-            { segments: ['load', 'density'], value: deleteField() },
-        ])
-    })
-
-    it('computeUndoDiff restores the replaced object exactly', () => {
-        const diff = { load: replaceField({ method: 'POWER', power: 300 }) }
-        const undo = computeUndoDiff(stored, diff)
-
-        expect(applyDiff(applyDiff(stored, diff), undo)).toEqual(stored)
-    })
-
-    describe('mergeDiffs', () => {
-        const apply = (...diffs: UpdateDiff<Stored>[]) =>
-            diffs.reduce((state, diff) => applyDiff(state, diff), stored)
-
-        const cases: {
-            name: string
-            first: UpdateDiff<Stored>
-            second: UpdateDiff<Stored>
-        }[] = [
-            {
-                name: 'a replace after a merge',
-                first: { load: { density: 5 } },
-                second: { load: replaceField({ method: 'POWER', power: 300 }) },
-            },
-            {
-                name: 'a merge after a replace',
-                first: { load: replaceField({ method: 'POWER', power: 300 }) },
-                second: { load: { power: 400 } },
-            },
-            {
-                name: 'a key deleted after a replace',
-                first: { load: replaceField({ method: 'POWER', power: 300 }) },
-                second: { load: { power: deleteField() } },
-            },
-            {
-                name: 'two replaces',
-                first: { load: replaceField({ method: 'POWER', power: 300 }) },
-                second: { load: replaceField({ method: 'DENSITY', density: 1 }) },
-            },
-            {
-                name: 'a delete after a replace',
-                first: { load: replaceField({ method: 'POWER', power: 300 }) },
-                second: { load: deleteField() },
-            },
-        ]
-
-        it.each(cases)(
-            '$name applies like the two diffs in order',
-            ({ first, second }) => {
-                expect(apply(mergeDiffs<Stored>(first, second))).toEqual(
-                    apply(first, second)
-                )
-            }
+    it('copies only the maps along a nested path', () => {
+        const result = replaceAtPath(
+            state,
+            ['requirements', 'COOLING', 'infiltration'],
+            { method: 'FLOW_RATE', flowRate: 50 }
         )
 
-        it('applies a merge after a replacement that holds a nested marker', () => {
-            type Nested = { a?: { nested?: { x?: number; y?: number } } }
-            const first: UpdateDiff<Nested> = {
-                a: replaceField({ nested: replaceField({ x: 1 }) }),
-            }
-            const second: UpdateDiff<Nested> = { a: { nested: { y: 2 } } }
-            const sequential = applyDiff(applyDiff<Nested>({}, first), second)
-
-            expect(sequential).toEqual({ a: { nested: { x: 1, y: 2 } } })
-            expect(applyDiff<Nested>({}, mergeDiffs(first, second))).toEqual(
-                sequential
-            )
+        expect(result.requirements.COOLING.infiltration).toEqual({
+            method: 'FLOW_RATE',
+            flowRate: 50,
         })
-
-        it('keeps a merge after a replace as one replacement', () => {
-            const merged = mergeDiffs<Stored>(
-                { load: replaceField({ method: 'POWER', power: 300 }) },
-                { load: { power: 400 } }
-            )
-
-            expect(isReplaceField((merged as Record<string, unknown>).load)).toBe(
-                true
-            )
-            expect(apply(merged)).toEqual({
-                ...stored,
-                load: { method: 'POWER', power: 400 },
-            })
-        })
+        expect(result.requirements.HEATING).toBe(state.requirements.HEATING)
+        expect(result.load).toBe(state.load)
     })
 
-    it('flattenDiff writes the replacement whole at its path', () => {
-        const flat = flattenDiff({
-            load: replaceField<FirestoreObject>({
-                method: 'POWER',
-                power: 300,
-                x: deleteField(),
-            }),
-            name: 'Lab',
-        })
-
-        expect(flat).toEqual({
-            load: { method: 'POWER', power: 300 },
-            name: 'Lab',
-        })
-        expect(Object.values(flat).some(isReplaceField)).toBe(false)
-    })
-
-    it('flattenDiffToFieldPaths writes the replacement whole at its path', () => {
+    it('creates a missing or non-map map along the path', () => {
         expect(
-            flattenDiffToFieldPaths({
-                a: { load: replaceField({ method: 'POWER', power: 300 }) },
-            })
-        ).toEqual([
-            {
-                segments: ['a', 'load'],
-                value: { method: 'POWER', power: 300 },
-            },
+            replaceAtPath<FirestoreObject>({ a: 1 }, ['a', 'b', 'c'], { d: 1 })
+        ).toEqual({ a: { b: { c: { d: 1 } } } })
+        expect(replaceAtPath<FirestoreObject>({}, ['x', 'y'], 2)).toEqual({
+            x: { y: 2 },
+        })
+    })
+
+    it('returns the same state for an equal value and keeps equal subtrees', () => {
+        expect(
+            replaceAtPath(state, ['load'], { method: 'DENSITY', density: 2 })
+        ).toBe(state)
+
+        const result = replaceAtPath(state, ['requirements'], {
+            COOLING: { infiltration: { method: 'ACH', ach: 0.5 } },
+            HEATING: { infiltration: { method: 'ACH', ach: 2 } },
+        })
+        expect(result.requirements.COOLING).toBe(state.requirements.COOLING)
+    })
+
+    it('copies the value, drops deleteField() keys in it, and keeps sentinels by reference', () => {
+        const sentinel = serverTimestamp()
+        const at = Timestamp.fromMillis(1)
+        const value = {
+            nested: { a: 1 },
+            list: [{ b: 2 }],
+            gone: deleteField(),
+            sentinel,
+            at,
+        }
+
+        const result = replaceAtPath<FirestoreObject>({}, ['obj'], value)
+
+        expect(result.obj).toEqual({
+            nested: { a: 1 },
+            list: [{ b: 2 }],
+            sentinel,
+            at,
+        })
+        expect(result.obj.nested).not.toBe(value.nested)
+        expect(result.obj.list).not.toBe(value.list)
+        expect(result.obj.sentinel).toBe(sentinel)
+        expect(result.obj.at).toBe(at)
+    })
+
+    it('removes the field for deleteField() as the whole value', () => {
+        expect(replaceAtPath(state, ['load'], deleteField())).toEqual({
+            name: 'Office',
+            requirements: state.requirements,
+        })
+        expect(replaceAtPath(state, ['missing'], deleteField())).toBe(state)
+    })
+
+    it('leads computeDiff to a deleteField() for each removed key only', () => {
+        const next = replaceAtPath(state, ['load'], {
+            method: 'POWER',
+            power: 300,
+        })
+
+        expect(computeDiff(state, next)).toEqual({
+            load: { method: 'POWER', power: 300, density: deleteField() },
+        })
+    })
+})
+
+describe('empty maps', () => {
+    it('computeDiff writes an empty map that replaces another value', () => {
+        expect(computeDiff<FirestoreObject>({ obj: null }, { obj: {} })).toEqual({
+            obj: {},
+        })
+        expect(computeDiff<FirestoreObject>({}, { obj: {} })).toEqual({
+            obj: {},
+        })
+        expect(computeDiff<FirestoreObject>({ obj: [1] }, { obj: {} })).toEqual({
+            obj: {},
+        })
+        expect(
+            computeDiff<FirestoreObject>(
+                { obj: { old: 1 } },
+                { obj: { empty: {} } }
+            )
+        ).toEqual({ obj: { empty: {}, old: deleteField() } })
+    })
+
+    it('computeDiff diffs a map that replaces a non-map against an empty map', () => {
+        // Not against the old value's own keys (an array's indexes, a
+        // Timestamp's fields).
+        expect(
+            computeDiff<FirestoreObject>({ obj: [1, 2] }, { obj: { a: 1 } })
+        ).toEqual({ obj: { a: 1 } })
+        expect(
+            computeDiff<FirestoreObject>(
+                { obj: Timestamp.fromMillis(1) },
+                { obj: { a: 1 } }
+            )
+        ).toEqual({ obj: { a: 1 } })
+    })
+
+    it('computeDiff still diffs a map over a map key by key', () => {
+        expect(
+            computeDiff<FirestoreObject>({ obj: { a: 1 } }, { obj: {} })
+        ).toEqual({ obj: { a: deleteField() } })
+        expect(
+            computeDiff<FirestoreObject>({ obj: { a: 1 } }, { obj: { a: 1 } })
+        ).toEqual({})
+        expect(
+            computeDiff<FirestoreObject>(
+                { obj: { a: 1 } },
+                { obj: { a: 1, b: undefined } }
+            )
+        ).toEqual({})
+    })
+
+    it('flattening keeps an empty map as a value', () => {
+        expect(flattenDiff({ obj: {}, a: { b: {} } })).toEqual({
+            obj: {},
+            'a.b': {},
+        })
+        expect(flattenDiffToFieldPaths({ obj: {}, a: { b: 1 } })).toEqual([
+            { segments: ['obj'], value: {} },
+            { segments: ['a', 'b'], value: 1 },
         ])
-    })
-
-    it('deepClone keeps the marker and copies its value', () => {
-        const value = { method: 'POWER', power: 300 }
-        const clone = deepClone({ load: replaceField(value) })
-
-        expect(isReplaceField(clone.load)).toBe(true)
-        expect(replaceFieldValue(clone.load)).toEqual(value)
-        expect(replaceFieldValue(clone.load)).not.toBe(value)
-    })
-
-    it('diffContainsPath and extractDiffValue read through the marker', () => {
-        const marker = replaceField({ method: 'POWER', power: 300 })
-        const diff = { load: marker }
-
-        expect(extractDiffValue(diff, 'load')).toBe(marker)
-        expect(extractDiffValue(diff, 'load.power')).toBe(300)
-        expect(diffContainsPath(diff, 'load.power')).toBe(true)
-        expect(diffContainsPath(diff, 'load.density')).toBe(false)
     })
 })
