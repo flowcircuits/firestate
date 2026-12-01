@@ -362,9 +362,27 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 rawBase as FirestoreObject,
                 newLocalState as FirestoreObject
             )
+            // Only field edits require an existing target at replay time.
+            // Explicit creates/deletes must still support redo/restore, and a
+            // local-only document is a valid target even before its first sync.
+            const editedDocIds = new Set(
+                Object.keys(rawBase).filter((id) => id in newLocalState)
+            )
+            const replay = (replayDiff: FirestoreObject) => {
+                const current = state.localState ?? state.syncState ?? {}
+                const applicable = Object.fromEntries(
+                    Object.entries(replayDiff).filter(
+                        ([id]) => !editedDocIds.has(id) || id in current
+                    )
+                )
+                updateState(
+                    applicable as WithFieldValue<DeepPartial<Record<string, TData>>>,
+                    { undoable: false }
+                )
+            }
             onPushUndo(
-                () => updateState(undoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
-                () => updateState(redoDiff as WithFieldValue<DeepPartial<Record<string, TData>>>, { undoable: false }),
+                () => replay(undoDiff),
+                () => replay(redoDiff),
                 undoOptions
             )
         }
