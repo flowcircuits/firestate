@@ -168,6 +168,20 @@ describe('intentional creation and restoration', () => {
         expect(sub.getState().data.X?.v).toBe(2)
     })
 
+    it('replays a grouped field edit after restoring a locally deleted document', async () => {
+        const sub = makeCollection()
+        h.fireCollectionSnapshot({ X: { name: 'X', v: 1 } })
+        sub.getHandle().update({ X: { v: 2 } }, { undoGroupId: 'edit-delete' })
+        sub.getHandle().remove('X', { undoGroupId: 'edit-delete' })
+        await syncAndResolve(sub)
+        h.fireCollectionSnapshot({})
+
+        await store.undoManager.undo()
+        expect(sub.getState().data.X?.v).toBe(1)
+        await store.undoManager.redo()
+        expect(sub.getState().data.X).toBeUndefined()
+    })
+
     it('collection delete undo restores even after the delete is confirmed', async () => {
         const sub = makeCollection()
         h.fireCollectionSnapshot({ X: { name: 'X', v: 1 } })

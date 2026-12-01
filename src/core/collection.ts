@@ -366,7 +366,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // Explicit creates/deletes must still support redo/restore, and a
             // local-only document is a valid target even before its first sync.
             const editedDocIds = new Set(
-                Object.keys(rawBase).filter((id) => id in newLocalState)
+                Object.keys(redoDiff).filter(
+                    (id) => id in rawBase && id in newLocalState
+                )
             )
             const replay = (replayDiff: FirestoreObject) => {
                 const current = state.localState ?? state.syncState ?? {}
