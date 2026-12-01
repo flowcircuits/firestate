@@ -36,7 +36,7 @@ import {
     replaceEqualDeep,
     valuesEqualForNoOp,
 } from '../utils/diff'
-import { assertFieldPath } from '../utils/field-path'
+import { assertReplaceAtArgs } from '../utils/replace-at-args'
 
 // Module-level counter so each subscription instance gets a unique sync key,
 // even when multiple instances target the same document path.
@@ -380,7 +380,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         undoOptions: UpdateOptions = {}
     ) => {
         if (isReadOnly) return
-        assertFieldPath(path, 1)
+        assertReplaceAtArgs(path, 1, value)
         editState(
             'replaceAt',
             (base) => replaceAtPath(base, path, value),

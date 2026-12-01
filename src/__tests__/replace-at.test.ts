@@ -22,8 +22,12 @@ import {
     deleteField,
     FieldPath,
     serverTimestamp,
+    vector,
+    type DocumentReference,
+    type FieldValue,
     type Timestamp,
 } from 'firebase/firestore'
+import { initializeApp } from 'firebase/app'
 import { createHarness, type Harness } from './test-harness'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
@@ -53,6 +57,9 @@ interface Doc {
         { infiltration?: Infiltration }
     >
     obj?: Record<string, unknown> | null
+    when?: Date
+    owner?: DocumentReference
+    owners?: DocumentReference[]
 }
 
 interface Item extends Doc {
@@ -61,6 +68,19 @@ interface Item extends Doc {
 
 const docDef = defineDocument<Doc>({ collection: 'docs', id: 'd1' })
 const itemsDef = defineCollection<Item>({ path: 'items' })
+
+// A real modular DocumentReference (the harness mocks `doc`). It carries the
+// Firestore instance, whose object graph has cycles.
+const firestore =
+    await vi.importActual<typeof import('firebase/firestore')>(
+        'firebase/firestore'
+    )
+const ownerRef = firestore.doc(
+    firestore.getFirestore(
+        initializeApp({ projectId: 'replace-at-test' }, 'replace-at-test')
+    ),
+    'users/u1'
+)
 
 const OLD: Doc = { name: 'Office', load: { method: 'DENSITY', density: 2 } }
 const POWER: Load = { method: 'POWER', power: 300 }
@@ -112,6 +132,7 @@ describe('replaceAt', () => {
             sub.load()
             const handle = () => sub.getHandle()
             return {
+                handle,
                 fireSnapshot: (data: object) => h.fireDocConfirmed(data),
                 update: ((diff, options) =>
                     handle().update(
@@ -456,6 +477,100 @@ describe('replaceAt', () => {
                 ])
             })
 
+            it('keeps a Date as a Date in state and in the write', async () => {
+                const sub = subscribe()
+                const when = new Date('2026-01-02T03:04:05Z')
+
+                sub.replaceAt(['when'], when)
+                sub.replaceAt(['obj'], { at: when, list: [when] })
+
+                const data = sub.data()!
+                const obj = data.obj as { at: Date; list: Date[] }
+                expect(data.when).toBeInstanceOf(Date)
+                expect(data.when?.getTime()).toBe(when.getTime())
+                expect(obj.at).toBeInstanceOf(Date)
+                expect(obj.list[0]).toBeInstanceOf(Date)
+
+                const args = (await sub.syncArgs())!
+                expect(args).toEqual([
+                    new FieldPath('when'),
+                    when,
+                    new FieldPath('obj', 'at'),
+                    when,
+                    new FieldPath('obj', 'list'),
+                    [when],
+                ])
+                expect(args[1]).toBeInstanceOf(Date)
+                expect(args[3]).toBeInstanceOf(Date)
+                expect((args[5] as Date[])[0]).toBeInstanceOf(Date)
+            })
+
+            it('keeps a DocumentReference by identity in state, the write, and undo/redo', async () => {
+                const sub = subscribe()
+
+                sub.replaceAt(['owner'], ownerRef)
+                sub.replaceAt(['owners'], [ownerRef])
+                sub.replaceAt(['obj'], { ref: ownerRef })
+
+                const read = () => {
+                    const data = sub.data()!
+                    return {
+                        owner: data.owner,
+                        owners: data.owners,
+                        ref: (data.obj as { ref: unknown } | undefined)?.ref,
+                    }
+                }
+                expect(read().owner).toBe(ownerRef)
+                expect(read().owners?.[0]).toBe(ownerRef)
+                expect(read().ref).toBe(ownerRef)
+
+                await store.undoManager.undo()
+                await store.undoManager.undo()
+                expect(read().owners).toBeUndefined()
+                await store.undoManager.redo()
+                expect(read().owners?.[0]).toBe(ownerRef)
+                await store.undoManager.redo()
+
+                const args = (await sub.syncArgs())!
+                expect(args).toHaveLength(6)
+                expect(args[0]).toEqual(new FieldPath('owner'))
+                expect(args[2]).toEqual(new FieldPath('owners'))
+                expect(args[4]).toEqual(new FieldPath('obj', 'ref'))
+                expect(args[1]).toBe(ownerRef)
+                expect((args[3] as unknown[])[0]).toBe(ownerRef)
+                expect(args[5]).toBe(ownerRef)
+            })
+
+            it('throws for undefined or a FieldValue as the whole value', () => {
+                const sub = subscribe()
+                const before = sub.state()
+
+                for (const value of [
+                    undefined,
+                    deleteField(),
+                    serverTimestamp(),
+                ]) {
+                    expect(() =>
+                        sub.replaceAt(['obj'], value as never)
+                    ).toThrow(/replaceAt\(\) needs a complete value/)
+                }
+                expect(sub.state()).toBe(before)
+                expect(store.undoManager.canUndo).toBe(false)
+            })
+
+            it('writes a sentinel inside a map', async () => {
+                const sub = subscribe()
+
+                sub.replaceAt(['obj'], { at: serverTimestamp(), n: 1 })
+
+                expect(await sub.syncArgs()).toEqual([
+                    new FieldPath('obj', 'at'),
+                    serverTimestamp(),
+                    new FieldPath('obj', 'n'),
+                    1,
+                ])
+            })
+
             it('throws for a path without a field', () => {
                 const sub = subscribe()
 
@@ -468,6 +583,67 @@ describe('replaceAt', () => {
             })
         }
     )
+
+    it('throws for a sparse path on a document', () => {
+        const sub = subscriptions.document()
+        sub.fireSnapshot(OLD)
+        const holeFirst = [, 'load']
+        const holeLast = ['load', 'method']
+        delete holeLast[1]
+
+        for (const path of [holeFirst, holeLast]) {
+            expect(() =>
+                sub.handle().replaceAt(path as never, POWER as never)
+            ).toThrow(/replaceAt\(\) needs a path/)
+        }
+        expect(sub.isSynced()).toBe(true)
+    })
+
+    it('throws for a sparse path on a collection', () => {
+        const sub = createCollectionSubscription({
+            store,
+            definition: itemsDef,
+            collectionPath: 'items',
+            onPushUndo,
+        })
+        sub.load()
+        h.fireCollectionSnapshot({ X: OLD })
+        const path = ['X', , 'load']
+
+        expect(() =>
+            sub.getHandle().replaceAt(path as never, POWER as never)
+        ).toThrow(/the document id, then the field/)
+        expect(sub.getState().isSynced).toBe(true)
+    })
+
+    it('ignores a collection document id that is only an inherited name', () => {
+        const sub = createCollectionSubscription({
+            store,
+            definition: itemsDef,
+            collectionPath: 'items',
+            onPushUndo,
+        })
+        sub.load()
+        h.fireCollectionSnapshot({ X: OLD })
+
+        for (const id of [
+            'toString',
+            'constructor',
+            'hasOwnProperty',
+            '__proto__',
+        ]) {
+            sub.getHandle().replaceAt([id, 'load'], POWER)
+            expect(console.warn).toHaveBeenCalledWith(
+                expect.stringContaining(
+                    `replaceAt() on items/${id} was ignored`
+                )
+            )
+        }
+
+        expect(Object.keys(sub.getState().data)).toEqual(['X'])
+        expect(sub.getState().isSynced).toBe(true)
+        expect(store.undoManager.canUndo).toBe(false)
+    })
 
     it('ignores a document replaceAt before there is data', () => {
         const sub = subscriptions.document()
@@ -512,6 +688,15 @@ interface TypedDoc {
     at?: Timestamp
     pair?: [string, number]
     meta?: { by: string; at: Timestamp }
+    extra?: unknown
+    bag?: Record<string, unknown>
+    stamp?: Timestamp | FieldValue
+    when?: Date
+    owner?: DocumentReference
+}
+
+interface Note {
+    text: string
 }
 
 /**
@@ -524,7 +709,11 @@ const typeChecks = (
     col: CollectionHandle<TypedDoc>,
     untyped: DocumentHandle<FirestoreObject>,
     next: Load,
-    path: DocumentFieldPath<TypedDoc>
+    path: DocumentFieldPath<TypedDoc>,
+    ts: Timestamp,
+    ref: DocumentReference,
+    unknownValue: unknown,
+    note: Note
 ) => {
     // Literals and a union-typed value.
     doc.replaceAt(['load'], { method: 'POWER', power: 300 })
@@ -542,9 +731,32 @@ const typeChecks = (
     doc.replaceAt(['rows'], [{ x: 1 }])
     doc.replaceAt(['pair'], ['a', 1])
     doc.replaceAt(['meta'], { by: 'me', at: serverTimestamp() })
-    // An untyped document takes any path and value.
+    // An untyped document takes any path and any complete value.
     untyped.replaceAt(['a', 'b', 'c'], { anything: 1 })
+    untyped.replaceAt(['a'], { at: serverTimestamp() })
+    // A field typed `unknown` takes any complete value, with sentinels inside
+    // a map.
+    doc.replaceAt(['extra'], { at: serverTimestamp(), list: [1] })
+    doc.replaceAt(['extra'], 'text')
+    doc.replaceAt(['extra'], null)
+    doc.replaceAt(['extra'], ts)
+    doc.replaceAt(['extra'], new Date())
+    doc.replaceAt(['extra'], ref)
+    doc.replaceAt(['extra'], [1, 'a'])
+    doc.replaceAt(['extra'], vector([1, 2]))
+    doc.replaceAt(['extra'], note)
+    doc.replaceAt(['bag', 'k'], { at: serverTimestamp() })
+    // Firestore value types are complete values.
+    doc.replaceAt(['stamp'], ts)
+    doc.replaceAt(['when'], new Date())
+    doc.replaceAt(['owner'], ref)
     void path
+
+    // Not rejected: TypeScript checks for another variant's keys only in a
+    // fresh object literal, not in a variable or a spread.
+    const stale = { method: 'POWER' as const, power: 1, density: 2 }
+    doc.replaceAt(['load'], stale)
+    doc.replaceAt(['load'], { ...stale })
 
     // @ts-expect-error `power` must be a number
     doc.replaceAt(['load'], { method: 'POWER', power: 'high' })
@@ -572,6 +784,26 @@ const typeChecks = (
     doc.replaceAt(['load'], deleteField())
     // @ts-expect-error a tuple keeps its length
     doc.replaceAt(['pair'], ['a'])
+
+    // No `undefined` and no bare FieldValue as the whole value, for any field.
+    // @ts-expect-error not a complete value
+    doc.replaceAt(['extra'], undefined)
+    // @ts-expect-error not a complete value
+    doc.replaceAt(['extra'], deleteField())
+    // @ts-expect-error not a complete value
+    doc.replaceAt(['extra'], serverTimestamp())
+    // @ts-expect-error an `unknown` value may be undefined
+    doc.replaceAt(['extra'], unknownValue)
+    // @ts-expect-error not a complete value
+    doc.replaceAt(['bag', 'k'], deleteField())
+    // @ts-expect-error not a complete value, even if the field allows one
+    doc.replaceAt(['stamp'], serverTimestamp())
+    // @ts-expect-error not a complete value
+    untyped.replaceAt(['a'], undefined)
+    // @ts-expect-error not a complete value
+    untyped.replaceAt(['a'], deleteField())
+    // @ts-expect-error not a complete value
+    col.replaceAt(['X', 'extra'], serverTimestamp())
 
     // update() still takes a merge diff, not a path.
     doc.update({ load: { method: 'POWER' } })

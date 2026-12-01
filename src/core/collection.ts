@@ -38,7 +38,7 @@ import {
     replaceEqualDeep,
     valuesEqualForNoOp,
 } from '../utils/diff'
-import { assertFieldPath } from '../utils/field-path'
+import { assertReplaceAtArgs, hasOwnKey } from '../utils/replace-at-args'
 
 // Module-level counter so each subscription instance gets a unique sync key,
 // even when multiple instances target the same collection path.
@@ -405,12 +405,14 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         undoOptions: UpdateOptions = {}
     ) => {
         if (isReadOnly) return
-        assertFieldPath(path, 2)
+        assertReplaceAtArgs(path, 2, value)
         const docId = path[0]!
         editState(
             'replaceAt',
             (base) => {
-                if (base[docId] === undefined) {
+                // Own keys only: an inherited name such as `toString` is
+                // not a document.
+                if (!hasOwnKey(base, docId)) {
                     if (process.env.NODE_ENV !== 'production') {
                         console.warn(
                             `[firestate] replaceAt() on ${collectionPath}/${docId} was ignored: the collection has no such document. ` +

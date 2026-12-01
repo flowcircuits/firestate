@@ -7,7 +7,6 @@ import type {
     GeoPoint,
     QueryConstraint,
     Timestamp,
-    VectorValue,
     WithFieldValue,
 } from 'firebase/firestore'
 import type { ZodType } from 'zod'
@@ -19,6 +18,17 @@ export type DeepPartial<T> = T extends object
     ? { [P in keyof T]?: DeepPartial<T[P]> }
     : T
 
+/**
+ * A Firestore value type or `FieldValue` sentinel: `Timestamp`, `GeoPoint`,
+ * `Bytes`, `VectorValue`, and every sentinel have an `isEqual` method. Matched
+ * by shape so the declarations import nothing that Firebase 10.0.0 lacks
+ * (`VectorValue` came later). A modular `DocumentReference` has no `isEqual`.
+ */
+type FirestoreValueLike = { isEqual(other: never): boolean }
+
+/** A `VectorValue`, matched by shape; see {@link FirestoreValueLike}. */
+type VectorValueLike = { toArray(): number[]; isEqual(other: never): boolean }
+
 /** Values a field path never steps into: they are written whole. */
 type PathLeaf =
     | string
@@ -28,13 +38,9 @@ type PathLeaf =
     | symbol
     | null
     | undefined
-    | FieldValue
-    | Timestamp
-    | GeoPoint
-    | Bytes
-    | DocumentReference
-    | VectorValue
     | Date
+    | DocumentReference
+    | FirestoreValueLike
     | readonly unknown[]
 
 /** The map variants of `T` that a field path can step into. */
@@ -87,12 +93,58 @@ export type ValueAtPath<T, P extends readonly string[]> = P extends readonly [
     : T
 
 /**
+ * A map, array, `Date`, or `DocumentReference`: any object without an
+ * `isEqual` method, which shuts out a bare `FieldValue`. The `any` index
+ * signature lets an object literal have any keys, and still accepts a value
+ * typed by an interface (an `unknown` one would not).
+ */
+type MapLike = object & {
+    readonly isEqual?: never
+    readonly [key: string]: any
+}
+
+/**
+ * Any complete Firestore value: what `replaceAt` takes for a field typed
+ * `unknown` or `any`. The Firestore value types that have an `isEqual` method
+ * are listed; a bare `FieldValue` is not one of them. Sentinels inside a map
+ * are allowed.
+ */
+type CompleteValue =
+    | string
+    | number
+    | boolean
+    | null
+    | Timestamp
+    | GeoPoint
+    | Bytes
+    | VectorValueLike
+    | MapLike
+
+/**
+ * `F` without a bare `FieldValue` member. A one-way check: `Timestamp`,
+ * `GeoPoint`, and `Bytes` match `FieldValue`'s shape (only `isEqual`), so
+ * `Exclude<F, FieldValue>` would drop them too, but `FieldValue` does not
+ * match theirs.
+ */
+type WithoutSentinel<F> = F extends FieldValue
+    ? FieldValue extends F
+        ? never
+        : F
+    : F
+
+/** The complete values `replaceAt` takes for a field of type `F`. */
+type ReplacementFor<F> = unknown extends F
+    ? CompleteValue
+    : WithFieldValue<WithoutSentinel<Exclude<F, undefined>>>
+
+/**
  * The value `replaceAt` takes for path `P` in `T`: a complete value of the
- * field's type. Nested fields may hold `FieldValue` sentinels, as in
+ * field's type. Not `undefined` and not a bare `FieldValue` sentinel, also for
+ * a field typed `unknown` or `any`. Nested fields may hold sentinels, as in
  * `update()`.
  */
-export type ReplaceAtValue<T, P extends readonly string[]> = WithFieldValue<
-    Exclude<ValueAtPath<T, P>, undefined>
+export type ReplaceAtValue<T, P extends readonly string[]> = ReplacementFor<
+    ValueAtPath<T, P>
 >
 
 /**
@@ -215,8 +267,16 @@ export interface DocumentHandle<T extends FirestoreObject> {
      * difference from the server state field by field, so each removed key
      * is written as `deleteField()`, and a concurrent remote edit to any
      * other field, including a new key inside the replaced map, survives.
+     * The exception is an empty map at a path that was missing or not a map:
+     * it is written whole, over any child a collaborator wrote there that
+     * this client has not seen.
      *
-     * Like `update()`, it needs current data, and it records one undo entry.
+     * `value` must be a complete value of the field's type: not `undefined`
+     * and not a bare `FieldValue` (sentinels inside a map are fine). A
+     * variable or a spread can still carry another variant's keys past the
+     * type check; they are written. Throws for such a value or a malformed
+     * path. Like `update()`, it needs current data, and it records one undo
+     * entry.
      *
      * @example
      * ```ts

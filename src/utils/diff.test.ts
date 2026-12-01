@@ -633,6 +633,22 @@ describe('diff utilities', () => {
             expect(cloned.home).toBeInstanceOf(GeoPoint)
         })
 
+        it('deepClone returns a Date and other class instances by reference', () => {
+            const when = new Date(1)
+            // A modular DocumentReference has no isEqual, and its Firestore
+            // instance has cycles; walking it overflowed the stack.
+            class Ref {
+                self: Ref = this
+            }
+            const ref = new Ref()
+            const cloned = deepClone({ when, ref, list: [when, ref] })
+
+            expect(cloned.when).toBe(when)
+            expect(cloned.ref).toBe(ref)
+            expect(cloned.list[0]).toBe(when)
+            expect(cloned.list[1]).toBe(ref)
+        })
+
         it('does not produce a diff when both sides hold an equal GeoPoint', () => {
             const from = { home: new GeoPoint(40.7, -74.0) }
             const to = { home: new GeoPoint(40.7, -74.0) }
@@ -1020,12 +1036,40 @@ describe('replaceAtPath', () => {
         expect(result.obj.at).toBe(at)
     })
 
-    it('removes the field for deleteField() as the whole value', () => {
-        expect(replaceAtPath(state, ['load'], deleteField())).toEqual({
-            name: 'Office',
-            requirements: state.requirements,
+    it('treats an inherited name as a missing key', () => {
+        const valueOf = Object.prototype.valueOf
+        const result = replaceAtPath<FirestoreObject>({}, ['valueOf'], valueOf)
+
+        expect(Object.prototype.hasOwnProperty.call(result, 'valueOf')).toBe(
+            true
+        )
+        expect(
+            replaceAtPath<FirestoreObject>({}, ['toString', 'a'], 1)
+        ).toEqual({ toString: { a: 1 } })
+    })
+
+    it('keeps a Date and a DocumentReference-like object by reference', () => {
+        const when = new Date(1)
+        // Stands in for a modular DocumentReference: a class instance without
+        // isEqual whose graph has a cycle.
+        class Ref {
+            self: Ref = this
+        }
+        const ref = new Ref()
+
+        const result = replaceAtPath<FirestoreObject>({}, ['obj'], {
+            when,
+            ref,
+            list: [when, ref],
         })
-        expect(replaceAtPath(state, ['missing'], deleteField())).toBe(state)
+
+        expect(result.obj.when).toBe(when)
+        expect(result.obj.ref).toBe(ref)
+        expect(result.obj.list[0]).toBe(when)
+        expect(result.obj.list[1]).toBe(ref)
+        expect(replaceAtPath<FirestoreObject>({}, ['when'], when).when).toBe(
+            when
+        )
     })
 
     it('leads computeDiff to a deleteField() for each removed key only', () => {

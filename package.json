@@ -28,6 +28,7 @@
         "test:watch": "vitest",
         "test:coverage": "vitest run --coverage",
         "typecheck": "tsc --noEmit",
+        "check:firebase-10": "bash compat/firebase-10/check.sh",
         "prepublishOnly": "npm run build"
     },
     "peerDependencies": {
