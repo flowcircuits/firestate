@@ -375,11 +375,30 @@ spaces.replaceAt([spaceId, 'load'], { method: 'POWER', power: 300 })
 `path` is a tuple of literal keys, so a key that contains a `.` is one segment.
 TypeScript checks the path against the document type and the value against the
 field's type: the value must be a complete value of that type (a union-typed
-value is fine), and a value of the wrong shape or with another variant's keys is
-rejected. A path stops at an array or a Firestore value type. `replaceAt` takes
-the same undo options as `update()` and is ignored, like `update()`, when the
-document has no data yet. A collection's `replaceAt` never creates a document:
-use `add()`.
+value is fine). A path stops at an array or a Firestore value type. `Date`s and
+`DocumentReference`s in the value are kept as they are.
+
+TypeScript rejects another variant's keys only in an object literal written at
+the call. A value passed through a variable, or spread from another object, can
+still carry the old variant's keys, and `replaceAt` writes them:
+
+```tsx
+const stale = { ...space.load, method: 'POWER', power: 300 } // keeps `density`
+spaces.replaceAt([spaceId, 'load'], stale) // no type error; `density` is written
+```
+
+Build the new variant from its own fields instead of spreading the old one.
+
+`undefined` or a bare `FieldValue` such as `deleteField()` or
+`serverTimestamp()` is not a complete value, also for a field typed `unknown`:
+the types reject it and the call throws. Use `update()` to delete a field or
+write a sentinel. Sentinels inside a map are fine. A malformed path (empty,
+sparse, or with an empty segment) throws too.
+
+`replaceAt` takes the same undo options as `update()` and is ignored, like
+`update()`, when the document has no data yet. A collection's `replaceAt` is
+ignored for a document id the collection does not hold, including an inherited
+name such as `toString`: it never creates a document, so use `add()`.
 
 **Local replacement, leaf-level sync.** The replacement only shapes local state.
 The write is still the difference between the server state and local state, so
@@ -393,7 +412,12 @@ concurrent edits:
 - A remote edit to a key the replacement removed loses: the local switch removed
   it explicitly, so the next write deletes it.
 
-An empty map that replaces `null` or another non-map value is written as `{}`.
+**Empty maps are the exception.** When the field is missing or not a map (for
+example `null`), `replaceAt(['obj'], {})` writes `obj = {}`, the whole field. A
+child that a collaborator wrote under it (`obj.child`) and that this client has
+not seen yet is overwritten. The same goes for an empty map nested in the value
+at a path that is not a map yet (`{ empty: {} }` writes `obj.empty = {}`).
+Replacing an existing map, even with `{}`, still writes leaf diffs.
 
 ### Undo/Redo
 

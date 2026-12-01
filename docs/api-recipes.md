@@ -179,12 +179,22 @@ spaces.replaceAt([spaceId, 'requirements', 'COOLING', 'infiltration'], {
 
 Point the path at the field you mean to replace: everything below it is
 replaced, and everything beside it is left alone. The value must be a complete
-value of the field's type.
+value of the field's type, not `undefined` or a bare sentinel such as
+`deleteField()`.
+
+Write the new variant out in full. TypeScript rejects another variant's keys
+only in an object literal at the call, so spreading the old value
+(`{ ...load, method: 'POWER', power: 300 }`) or passing a variable can carry
+`density` through without a type error, and it gets written.
 
 The replacement is local. The write sets the new keys and deletes the removed
 ones one by one (`load.method`, `load.power`, `load.density: deleteField()`), so
 a collaborator's edit to another field, or a key they add inside `load`,
 survives. An edit they make to `load.density` loses to the local deletion.
+
+An empty map over a field that is missing or not a map is the exception: it
+is written whole (`obj = {}`), so a child a collaborator wrote under that field
+and this client has not seen yet is overwritten.
 
 ## Lazy Collections
 

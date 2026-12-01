@@ -46,9 +46,13 @@ pnpm install
 pnpm typecheck
 pnpm test
 pnpm build
+pnpm check:firebase-10
 ```
 
-CI runs `pnpm typecheck`, `pnpm build`, and `pnpm test` on Node 22.
+CI runs `pnpm typecheck`, `pnpm build`, `pnpm test`, and `pnpm check:firebase-10`
+on Node 22. `check:firebase-10` packs the package and type-checks
+`compat/firebase-10/consumer.ts` against firebase@10.0.0, the floor of the peer
+range, with `skipLibCheck: false`.
 
 ## Source Map
 
@@ -217,17 +221,30 @@ Preserve these unless the task explicitly changes them.
   `replaceAt(path, value)` (document: field segments; collection: document id,
   then field segments) replaces the subtree at `path` when it builds the next
   `localState` (`replaceAtPath`) and otherwise shares `update`'s pipeline
-  (no-op collapse, undo, notify, autosave, rebase). It never writes on its own
-  and never writes a whole map at the parent path: the sync stays
-  `computeDiff(syncState, localState)`, so each removed key goes out as a
-  `deleteField()` leaf. Concurrency follows from that: a remote edit to another
-  field survives, including a key added inside the replaced map, and a remote
-  edit to a key the replacement removed loses to the local deletion. Like
-  `update`, it needs current data; on a collection it ignores a document id the
-  collection does not hold (it never creates documents). A malformed path
-  throws. Its types (`DocumentFieldPath`, `CollectionFieldPath`,
-  `ValueAtPath`, `ReplaceAtValue`) enumerate paths through maps only, up to 10
-  segments, and require a complete value (no `undefined`, no root sentinel).
+  (no-op collapse, undo, notify, autosave, rebase). It never writes on its own:
+  the sync stays `computeDiff(syncState, localState)`, so replacing an existing
+  map writes leaves and each removed key goes out as a `deleteField()` leaf.
+  Concurrency follows from that: a remote edit to another field survives,
+  including a key added inside the replaced map, and a remote edit to a key the
+  replacement removed loses to the local deletion. The exception is an empty
+  map at a path that was missing or not a map: it is written whole (`obj = {}`)
+  and overwrites a concurrent child this client has not seen. Like `update`, it
+  needs current data; on a collection it ignores a document id the collection
+  does not hold as an own key (`toString` is not a document; it never creates
+  documents). It throws for a malformed path (empty, sparse, or with an empty
+  segment) and for `undefined` or a bare `FieldValue` as the whole value. Its
+  types (`DocumentFieldPath`, `CollectionFieldPath`, `ValueAtPath`,
+  `ReplaceAtValue`) enumerate paths through maps only, up to 10 segments, and
+  reject the same root values, also for `unknown`/`any` fields. TypeScript's
+  excess-property check is the only thing that rejects another variant's keys,
+  so it misses a value passed through a variable or a spread; do not document
+  stale-key rejection as a guarantee.
+- `deepClone` copies only plain objects and arrays. Every other object
+  (Firestore values, `Date`, a modular `DocumentReference`, which has no
+  `isEqual` and holds a Firestore instance with cycles) is kept by reference.
+- Public declarations must compile against firebase@10.0.0 with
+  `skipLibCheck: false`: import no type that 10.0.0 lacks (such as
+  `VectorValue`; match it by shape instead), and keep the peer range.
 - `computeDiff` diffs a map that replaces a non-map value against `{}` (not the
   old value's own keys), and writes `{}` when that map has no keys; both
   flatten helpers keep an empty object as a value. So an empty map that
@@ -270,7 +287,10 @@ Add or update focused tests near the behavior being changed:
   `src/__tests__/reconcile.test.ts`, and `src/__tests__/fieldpath.test.ts`.
 - Diff behavior: `src/utils/diff.test.ts`.
 - `replaceAt` on document and collection subscriptions (writes, undo,
-  coalescing, rebase, types): `src/__tests__/replace-at.test.ts`.
+  coalescing, rebase, input checks, `Date`/`DocumentReference` values, types):
+  `src/__tests__/replace-at.test.ts`.
+- Published declarations against firebase@10.0.0:
+  `compat/firebase-10/consumer.ts`, run by `pnpm check:firebase-10`.
 - Structural sharing and dev-mode freezing (identity across edits, snapshots,
   and rebases): `src/__tests__/structural-sharing.test.ts`.
 - Snapshot burst batching: `src/__tests__/snapshot-batching.test.ts`.
