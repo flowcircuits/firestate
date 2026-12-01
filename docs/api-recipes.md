@@ -524,3 +524,12 @@ const { data: title } = useProject(
 A read-only-by-default definition can still be written by a specific hook that
 opts back in with `readOnly: false` — it gets a writable handle off the same
 shared state, no fork.
+
+## Prototype-Named Map Keys
+
+Map keys such as `constructor`, `toString`, and `hasOwnProperty` are ordinary
+own fields, not inherited JavaScript members. For example,
+`handle.update({ m: { constructor: deleteField() } })` removes `m.constructor`
+from local state and sends its deletion on sync. Document `set()` replaces the
+whole document, so omitting a key removes it without a delete sentinel in the
+replacement payload. These edits also survive incoming snapshots and undo/redo.
