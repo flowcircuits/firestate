@@ -430,6 +430,31 @@ describe.each(['document', 'collection'] as const)(
             expect(h.commitCount()).toBe(1)
         })
 
+        it('drops an edit back to the snapshot after a write of the stored instant as a Timestamp subclass', async () => {
+            class AppTimestamp extends Timestamp {}
+            const { sub, snapshot, edit, data } = setup(kind)
+            const stored = new Timestamp(10, 0)
+
+            snapshot({ f: 'A', remote: 0, at: stored })
+            // Firestore stores the instant, not the class, so the write gets
+            // no echo.
+            edit({ at: new AppTimestamp(10, 0) })
+            const first = sub.sync()
+            await h.flushMicrotasks()
+            h.resolveNextCommit()
+            await first
+
+            edit({ at: stored })
+            await sub.sync()
+            expect(sub.getState().isSynced).toBe(true)
+
+            snapshot({ f: 'A', remote: 0, at: new Timestamp(99, 0) })
+            await sub.sync()
+            expect(data().at).toEqual(new Timestamp(99, 0))
+            expect(sub.getState().isSynced).toBe(true)
+            expect(h.commitCount()).toBe(1)
+        })
+
         it('drops an edit back to the snapshot after a no-op transform beside an unchanged NaN', async () => {
             const { sub, snapshot, edit, data } = setup(kind)
 

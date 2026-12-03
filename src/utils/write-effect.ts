@@ -7,50 +7,109 @@ const isMap = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' &&
     Object.getPrototypeOf(value) === Object.prototype
 
-// A value can leave the stored data as it is even when a diff reports it:
-// Firestore ignores `undefined` (or stores it as null in an array), a diff
-// reports `NaN` (or a vector that holds it) as changed even when it is not,
-// Firestore truncates a Timestamp finer than a microsecond, and the SDK
-// converts other objects, such as a Date (stored as a Timestamp). Arrays and
-// the maps in them are written whole, so check their contents too.
-const storedAsWritten = (value: unknown): boolean => {
-    if (value === undefined || Number.isNaN(value)) return false
-    if (value instanceof Timestamp) return value.nanoseconds % 1000 === 0
-    // Array.from visits holes, which Firestore stores as null.
-    if (Array.isArray(value)) return Array.from(value).every(storedAsWritten)
-    if (value === null || typeof value !== 'object') return true
-    if (isMap(value)) return Object.values(value).every(storedAsWritten)
-    // Any other object counts only as a Firestore value that equals itself.
+const hasIsEqual = (
+    value: unknown
+): value is { isEqual: (other: unknown) => unknown } =>
+    value !== null &&
+    typeof value === 'object' &&
+    'isEqual' in value &&
+    typeof value.isEqual === 'function'
+
+const ownValue = (record: Record<string, unknown>, key: string): unknown =>
+    Object.hasOwn(record, key) ? record[key] : undefined
+
+// Firestore stores a time as an instant to the microsecond, whatever its
+// JavaScript class.
+const storedInstant = (time: Timestamp | Date): string => {
+    const at = time instanceof Date ? Timestamp.fromDate(time) : time
+    return `${at.seconds}.${Math.floor(at.nanoseconds / 1000)}`
+}
+
+/**
+ * Whether Firestore certainly stores `written` as something other than
+ * `stored`, the value it holds now (undefined when the field is missing).
+ * The diff tells values apart by JavaScript prototype, identity and `!==`,
+ * but Firestore stores data: a Timestamp subclass or a Date as its instant,
+ * NaN as NaN, `undefined` not at all, and an array hole as null. When the
+ * stored data can be the same, the answer is no.
+ */
+const storesDifferently = (written: unknown, stored: unknown): boolean => {
+    if (written === undefined) return false
+    if (stored === undefined) return true
+    if (written instanceof Timestamp || written instanceof Date) {
+        return (
+            !(stored instanceof Timestamp) ||
+            storedInstant(written) !== storedInstant(stored)
+        )
+    }
+    if (typeof written === 'number') {
+        if (typeof stored !== 'number') return true
+        return Number.isNaN(written)
+            ? !Number.isNaN(stored)
+            : written !== stored
+    }
+    if (Array.isArray(written)) {
+        if (!Array.isArray(stored) || written.length !== stored.length) {
+            return true
+        }
+        // Array.from visits holes; Firestore stores holes and undefined as
+        // null.
+        return Array.from(written).some((item, i) =>
+            storesDifferently(item ?? null, stored[i])
+        )
+    }
+    if (isMap(written)) {
+        if (!isMap(stored)) return true
+        // A whole map replaces the stored one, without its undefined fields.
+        return (
+            Object.keys(stored).some(
+                (key) => ownValue(written, key) === undefined
+            ) ||
+            Object.keys(written).some((key) =>
+                storesDifferently(written[key], ownValue(stored, key))
+            )
+        )
+    }
+    if (written === null || typeof written !== 'object') {
+        return written !== stored
+    }
+    // Any other Firestore value (a GeoPoint, Bytes, a reference, a vector)
+    // compares only with one of the same class; a subclass may store the same
+    // data. A value that does not equal itself, such as a vector that holds
+    // NaN, may be stored as it is. The SDK rejects any other object.
+    if (!hasIsEqual(written)) return false
+    if (!hasIsEqual(stored)) return true
     return (
-        'isEqual' in value &&
-        typeof value.isEqual === 'function' &&
-        value.isEqual(value) === true
+        Object.getPrototypeOf(written) === Object.getPrototypeOf(stored) &&
+        written.isEqual(written) === true &&
+        written.isEqual(stored) === false
     )
 }
 
 /**
- * Whether writing `diff` over `baseline` certainly changes the stored data.
- * Plain values count, and so does `deleteField()` for a field that exists in
- * `baseline` through plain maps. A FieldValue transform (`arrayUnion`,
- * `arrayRemove`, `increment`, `serverTimestamp`) does not: some leave the
- * value as it is, and Firestore then raises no listener event for the write.
- * Nor does a value that holds `undefined`, `NaN`, a `Date`, or a `Timestamp`
- * finer than a microsecond.
+ * Whether writing `diff` over `baseline` certainly changes the stored data,
+ * so that Firestore raises a listener event for it. A value counts only when
+ * Firestore certainly stores it differently from what `baseline` holds at
+ * that path, and `deleteField()` only for a field that exists there through
+ * plain maps. A FieldValue transform (`arrayUnion`, `arrayRemove`,
+ * `increment`, `serverTimestamp`) does not count: some leave the value as it
+ * is.
  */
 export const diffCertainlyChangesData = (
     diff: Record<string, unknown>,
     baseline: unknown
 ): boolean =>
     Object.entries(diff).some(([key, value]) => {
-        const exists = isMap(baseline) && Object.hasOwn(baseline, key)
+        const stored = isMap(baseline) ? ownValue(baseline, key) : undefined
         if (value instanceof FieldValue) {
-            return exists && DELETE_FIELD.isEqual(value)
-        }
-        if (isMap(value) && Object.keys(value).length > 0) {
-            return diffCertainlyChangesData(
-                value,
-                exists ? baseline[key] : undefined
+            return (
+                isMap(baseline) &&
+                Object.hasOwn(baseline, key) &&
+                DELETE_FIELD.isEqual(value)
             )
         }
-        return storedAsWritten(value)
+        if (isMap(value) && Object.keys(value).length > 0) {
+            return diffCertainlyChangesData(value, stored)
+        }
+        return storesDifferently(value, stored)
     })

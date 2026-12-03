@@ -11,27 +11,46 @@ import {
 } from 'firebase/firestore'
 import { diffCertainlyChangesData } from './write-effect'
 
+class AppTimestamp extends Timestamp {}
+class AppGeoPoint extends GeoPoint {}
+
 // The stored data each diff is written over.
-const baseline = { f: 'A', v: vector([1]), X: { f: 'A' } }
+const baseline = {
+    f: 'A',
+    n: 1,
+    nan: NaN,
+    tags: ['A'],
+    samples: [1, NaN],
+    holes: [null],
+    list: [{ a: 1, b: 2 }],
+    at: new Timestamp(10, 0),
+    times: [new Timestamp(10, 0)],
+    place: new GeoPoint(1, 2),
+    v: vector([1]),
+    X: { f: 'A' },
+}
 
 describe('diffCertainlyChangesData', () => {
     it.each([
         ['a plain value', { f: 'B' }],
-        ['a nested plain value', { m: { k: 1 } }],
+        ['a new field', { g: 'A' }],
+        ['a nested plain value', { X: { f: 'B' } }],
         ['an array', { tags: ['A', 'B'] }],
-        ['a Firestore value type', { at: Timestamp.fromMillis(0) }],
-        ['a vector', { v: vector([1, 2]) }],
-        ['a GeoPoint', { at: new GeoPoint(1, 2) }],
-        ['a timestamp in whole microseconds', { at: new Timestamp(0, 1000) }],
+        ['an array whose map lost a field', { list: [{ a: 1 }] }],
+        ['a later instant', { at: new Timestamp(11, 0) }],
+        ['a later instant as a Date', { at: new Date(11_000) }],
         [
-            'an array of timestamps in whole microseconds',
-            { at: [new Timestamp(0, 1000), { t: new Timestamp(1, 0) }] },
+            'a later instant as a Timestamp subclass',
+            { at: new AppTimestamp(11, 0) },
         ],
+        ['NaN over a number', { n: NaN }],
+        ['a vector', { v: vector([1, 2]) }],
+        ['a new GeoPoint', { geo: new GeoPoint(1, 2) }],
+        ['an empty map over a value', { f: {} }],
         ['deleteField()', { f: deleteField() }],
-        ['a plain value beside a transform', { f: 'B', n: increment(1) }],
-        ['a removed collection document', { X: deleteField() }],
         ['deleteField() of a nested field', { X: { f: deleteField() } }],
-        ['an empty map', { m: {} }],
+        ['a removed collection document', { X: deleteField() }],
+        ['a plain value beside a transform', { f: 'B', n: increment(1) }],
     ])('counts %s', (_, diff) => {
         expect(diffCertainlyChangesData(diff, baseline)).toBe(true)
     })
@@ -41,30 +60,35 @@ describe('diffCertainlyChangesData', () => {
         ['arrayRemove', { tags: arrayRemove('A') }],
         ['increment', { n: increment(0) }],
         ['serverTimestamp', { at: serverTimestamp() }],
-        [
-            'a timestamp finer than a microsecond',
-            { at: new Timestamp(0, 1001) },
-        ],
-        [
-            'an array that holds a finer timestamp',
-            { at: ['x', { t: new Timestamp(0, 1001) }] },
-        ],
-        ['NaN', { n: NaN }],
-        ['an array that holds NaN', { samples: [1, NaN] }],
-        ['undefined', { f: undefined }],
-        ['an array that holds undefined', { list: [{ v: undefined }] }],
-        ['an array with a hole', { list: Array(1) }],
-        ['a vector that holds NaN', { v: vector([1, NaN]) }],
-        ['a Date', { at: new Date(0) }],
-        ['an array that holds a Date', { list: [new Date(0)] }],
         ['nested transforms', { X: { tags: arrayUnion('A') } }],
+        [
+            'the stored instant as a Timestamp subclass',
+            { at: new AppTimestamp(10, 0) },
+        ],
+        ['the stored instant as a Date', { at: new Date(10_000) }],
+        [
+            'the stored instant finer than a microsecond',
+            { at: new Timestamp(10, 999) },
+        ],
+        ['an array of stored instants as Dates', { times: [new Date(10_000)] }],
+        ['NaN over NaN', { nan: NaN }],
+        ['an array that holds the stored NaN', { samples: [1, NaN] }],
+        ['undefined', { f: undefined }],
+        ['an array hole over null', { holes: Array(1) }],
+        ['undefined in an array over null', { holes: [undefined] }],
+        ['a vector that holds NaN', { v: vector([1, NaN]) }],
+        [
+            'a GeoPoint subclass over the stored point',
+            { place: new AppGeoPoint(1, 2) },
+        ],
+        ['an object the SDK cannot store', { f: new (class Custom {})() }],
         ['deleteField() of a missing field', { g: deleteField() }],
         [
             'deleteField() inside a Firestore value',
             { v: { _values: deleteField() } },
         ],
         ['an empty diff', {}],
-    ])('does not count %s alone', (_, diff) => {
+    ])('does not count %s', (_, diff) => {
         expect(diffCertainlyChangesData(diff, baseline)).toBe(false)
     })
 
