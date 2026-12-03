@@ -467,9 +467,14 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
     }
 
-    // A failed write sends nothing, so an edit that sync() kept for its echo
-    // and that matches syncState needs no write.
-    const dropEditMatchingSyncState = () => {
+    // A failed write sends nothing. If it still owns the in-flight marker, no
+    // write is in flight any more, so an edit that sync() kept for its echo
+    // and that matches syncState needs no write. A newer write keeps its
+    // marker, and the edit it holds.
+    const releaseFailedWrite = (submitted: TData | null) => {
+        if (state.inflightLocalState !== submitted) return
+        state.waitingForUpdate = false
+        state.inflightLocalState = undefined
         if (state.syncState && isDeepEqual(state.localState, state.syncState)) {
             state.localState = undefined
         }
@@ -491,9 +496,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 await deleteDoc(docRef)
             } catch (error) {
                 console.error('Sync failed:', error)
-                state.waitingForUpdate = false
-                state.inflightLocalState = undefined
-                dropEditMatchingSyncState()
+                releaseFailedWrite(null)
                 state.error = error as Error
                 store.reportError(error as Error, {
                     type: 'document',
@@ -591,9 +594,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             state.committedWrite = committing
         } catch (error) {
             console.error('Sync failed:', error)
-            state.waitingForUpdate = false
-            state.inflightLocalState = undefined
-            dropEditMatchingSyncState()
+            releaseFailedWrite(committing)
             // Surface to React: handle.error reflects the failure and the
             // listener will keep state.localState so consumers can retry by
             // calling sync() or by issuing another update. Autosave is not

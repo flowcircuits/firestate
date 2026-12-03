@@ -323,9 +323,10 @@ an undo inside the autosave window costs no write. While such a write is in
 flight, the server is moving off `syncState`, so an edit back to it stays
 pending with no write. The echo's rebase then measures it against the submitted
 payload, and the next sync writes it. If the write fails instead, an edit kept
-for it that still matches `syncState` is dropped. For a document, an undo of an
-in-flight delete also stays pending; the missing-document snapshot keeps that
-restore and schedules the autosave that recreates the document.
+for it that still matches `syncState` is dropped; a failure of an older write
+leaves a newer write's edit held. For a document, an undo of an in-flight delete
+also stays pending; the missing-document snapshot keeps that restore and
+schedules the autosave that recreates the document.
 
 A write that leaves the stored data, or the query result, unchanged gets no
 listener event. A write also stays in flight until the next snapshot, even

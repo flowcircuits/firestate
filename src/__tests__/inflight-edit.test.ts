@@ -255,6 +255,37 @@ describe.each(['document', 'collection'] as const)(
             expect(h.commitCount()).toBe(1)
         })
 
+        it('keeps the edit held for a newer write when an older write fails', async () => {
+            const { sub, snapshot, update, data, expectWrite } = setup(kind)
+
+            snapshot({ f: 'A', remote: 0 })
+            update('B')
+            const first = sub.sync()
+            await h.flushMicrotasks()
+            snapshot({ f: 'B', remote: 0 }, true)
+            update('C')
+            const second = sub.sync()
+            await h.flushMicrotasks()
+            // B again matches the last snapshot while the write of C is in
+            // flight.
+            update('B')
+            await sub.sync()
+
+            h.rejectNextCommit('unavailable')
+            await first
+            expect(data().f).toBe('B')
+            expect(sub.getState().isSynced).toBe(false)
+
+            snapshot({ f: 'C', remote: 0 }, true)
+            h.resolveNextCommit()
+            await second
+            const third = sub.sync()
+            await h.flushMicrotasks()
+            expectWrite('B')
+            h.resolveNextCommit()
+            await third
+        })
+
         it('writes the edit with autosave when the echo is slower than the delay', async () => {
             useAutosave()
             const { sub, snapshot, update, data, expectWrite } = setup(kind)
@@ -464,6 +495,40 @@ describe.each(['document', 'collection'] as const)(
         })
     }
 )
+
+describe('document undo of a delete while an older update fails', () => {
+    it('recreates the document after the delete', async () => {
+        const { sub, snapshot, update, data } = setup('document')
+
+        snapshot({ f: 'A', remote: 0 })
+        update('B')
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        snapshot({ f: 'B', remote: 0 }, true)
+        ;(sub.getHandle() as DocumentHandle<Data>).delete()
+        const second = sub.sync()
+        await h.flushMicrotasks()
+        await store.undoManager.undo()
+
+        // The older update fails; the restore is for the delete still in
+        // flight.
+        h.rejectNextCommit('unavailable')
+        await first
+        expect(data()).toEqual({ f: 'B', remote: 0 })
+
+        h.resolveNextCommit()
+        await second
+        h.fireDocConfirmed(null)
+        const third = sub.sync()
+        await h.flushMicrotasks()
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.kind).toBe('set')
+        expect(commit.data).toEqual({ f: 'B', remote: 0 })
+        h.resolveNextCommit()
+        await third
+    })
+})
 
 describe('document undo of a delete that fails before its echo', () => {
     it('settles the restore without a write', async () => {
