@@ -88,11 +88,14 @@ interface DocumentInternalState<T extends FirestoreObject> {
     waitingForUpdate: boolean
     inflightLocalState: T | null | undefined
     /**
-     * Whether the in-flight write certainly changes the stored data, judged
-     * by sync() from the write's own diff. The cloned `inflightLocalState`
-     * cannot tell: cloning turns some values, such as a Date, into maps.
+     * The write sync() sent last, one object per submission, so a failed
+     * write can tell whether it still owns the in-flight marker (every
+     * delete's marker is null). `changesData` says whether the write
+     * certainly changes the stored data, judged by sync() from the write's
+     * own diff. The cloned `inflightLocalState` cannot tell: cloning turns
+     * some values, such as a Date, into maps.
      */
-    inflightChangesData: boolean
+    inflightWrite: { changesData: boolean } | undefined
     /**
      * The payload of the last write the server durably accepted (set the
      * moment the write promise resolves, consumed by the next snapshot's
@@ -197,7 +200,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         error: undefined,
         waitingForUpdate: false,
         inflightLocalState: undefined,
-        inflightChangesData: false,
+        inflightWrite: undefined,
         committedWrite: undefined,
         isSetOperation: false,
         displayOverrides: new Map(),
@@ -467,12 +470,13 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
     }
 
-    // A failed write sends nothing. If it still owns the in-flight marker, no
-    // write is in flight any more, so an edit that sync() kept for its echo
-    // and that matches syncState needs no write. A newer write keeps its
-    // marker, and the edit it holds.
-    const releaseFailedWrite = (submitted: TData | null) => {
-        if (state.inflightLocalState !== submitted) return
+    // A failed write sends nothing. If it is still the last write sync() sent,
+    // no write is in flight any more, so an edit that sync() kept for its echo
+    // and that matches syncState needs no write. A newer write, a newer delete
+    // too, keeps its marker and the edit it holds.
+    const releaseFailedWrite = (write: { changesData: boolean }) => {
+        if (state.inflightWrite !== write) return
+        state.inflightWrite = undefined
         state.waitingForUpdate = false
         state.inflightLocalState = undefined
         if (state.syncState && isDeepEqual(state.localState, state.syncState)) {
@@ -488,15 +492,16 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // Pending delete — issue deleteDoc and let the listener confirm via
         // handleMissingDocument. Undo was already pushed at mutation time.
         if (state.localState === null) {
+            const write = { changesData: true }
             state.inflightLocalState = null
-            state.inflightChangesData = true
+            state.inflightWrite = write
             state.waitingForUpdate = true
 
             try {
                 await deleteDoc(docRef)
             } catch (error) {
                 console.error('Sync failed:', error)
-                releaseFailedWrite(null)
+                releaseFailedWrite(write)
                 state.error = error as Error
                 store.reportError(error as Error, {
                     type: 'document',
@@ -519,7 +524,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             // no echo, so it does not hold the edit.
             if (
                 state.inflightLocalState !== undefined &&
-                state.inflightChangesData
+                state.inflightWrite?.changesData
             ) {
                 return
             }
@@ -554,10 +559,13 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // would then capture `undefined`, losing the sentinel record and making
         // serverTimestamp churn / increment double-apply. Mirrors collection.ts.
         const committing = deepClone(state.localState)
+        const write = {
+            changesData:
+                diff === undefined ||
+                diffCertainlyChangesData(diff, state.syncState),
+        }
         state.inflightLocalState = committing
-        state.inflightChangesData =
-            diff === undefined ||
-            diffCertainlyChangesData(diff, state.syncState)
+        state.inflightWrite = write
 
         state.waitingForUpdate = true
 
@@ -594,7 +602,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             state.committedWrite = committing
         } catch (error) {
             console.error('Sync failed:', error)
-            releaseFailedWrite(committing)
+            releaseFailedWrite(write)
             // Surface to React: handle.error reflects the failure and the
             // listener will keep state.localState so consumers can retry by
             // calling sync() or by issuing another update. Autosave is not
@@ -726,11 +734,15 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
 
         if (state.waitingForUpdate) {
+            // sync() holds an undo of an in-flight delete for that delete's
+            // echo, which this is: flush the restore. An edit that sync()
+            // already sent is in flight itself and is not scheduled again.
+            const restoreHeld =
+                state.inflightLocalState === null &&
+                state.localState !== undefined
             state.waitingForUpdate = false
             state.inflightLocalState = undefined
-            // sync() keeps an edit pending while a write is in flight, such
-            // as an undo of this delete. Flush the edit that survived.
-            if (state.localState !== undefined) scheduleAutosave()
+            if (restoreHeld) scheduleAutosave()
         }
         if (minLoadTimeElapsed) {
             state.isLoading = false

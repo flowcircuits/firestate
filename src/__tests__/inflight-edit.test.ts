@@ -705,3 +705,59 @@ describe('collection constraints added before the listener attaches', () => {
         expect(h.commitCount()).toBe(1)
     })
 })
+
+describe('document undo of a second delete while the first delete fails', () => {
+    it('keeps the restore and writes it after the second delete', async () => {
+        const { sub, snapshot, data } = setup('document')
+
+        snapshot({ f: 'A', remote: 0 })
+        ;(sub.getHandle() as DocumentHandle<Data>).delete()
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        const second = sub.sync()
+        await h.flushMicrotasks()
+        expect(h.pendingCommits().map((commit) => commit.kind)).toEqual([
+            'delete',
+            'delete',
+        ])
+        await store.undoManager.undo()
+
+        // The first delete fails; the restore is for the second, still in
+        // flight.
+        h.rejectNextCommit('unavailable')
+        await first
+        h.resolveNextCommit()
+        await second
+        h.fireDocConfirmed(null)
+        expect(data()).toEqual({ f: 'A', remote: 0 })
+
+        const third = sub.sync()
+        await h.flushMicrotasks()
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.kind).toBe('set')
+        expect(commit.data).toEqual({ f: 'A', remote: 0 })
+        h.resolveNextCommit()
+        await third
+    })
+})
+
+describe('document set rejected after a missing snapshot', () => {
+    it('is not sent again by autosave', async () => {
+        useAutosave()
+        const { sub, snapshot } = setup('document')
+
+        snapshot({ f: 'A', remote: 0 })
+        ;(sub.getHandle() as DocumentHandle<Data>).set({ f: 'B', remote: 0 })
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(h.pendingCommits()[0]?.kind).toBe('set')
+
+        // The set is already sent, so this snapshot must not schedule it
+        // again; after the rejection, only an edit or sync() retries it.
+        h.fireDocConfirmed(null)
+        h.rejectNextCommit('permission-denied')
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(sub.getState().error).toBeDefined()
+        expect(h.commitCount()).toBe(1)
+    })
+})
