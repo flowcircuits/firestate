@@ -785,3 +785,28 @@ describe('document set held for an update echo, then deleted remotely', () => {
         expect(h.commitCount()).toBe(2)
     })
 })
+
+describe('document create that fails after its optimistic echo', () => {
+    it('keeps the set for a retry', async () => {
+        const { sub } = setup('document')
+
+        h.fireDocConfirmed(null)
+        ;(sub.getHandle() as DocumentHandle<Data>).set({ f: 'A', remote: 0 })
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        h.fireDocSnapshot({ f: 'A', remote: 0 }, { hasPendingWrites: true })
+        h.rejectNextCommit('permission-denied')
+        await first
+        h.fireDocConfirmed(null)
+        expect(sub.getState().isSynced).toBe(false)
+
+        const second = sub.sync()
+        await h.flushMicrotasks()
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.kind).toBe('set')
+        expect(commit.data).toEqual({ f: 'A', remote: 0 })
+        h.resolveNextCommit()
+        await second
+    })
+})

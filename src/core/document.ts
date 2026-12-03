@@ -482,7 +482,13 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     // and that matches syncState needs no write. A newer write, a newer delete
     // too, keeps its marker and the edit it holds.
     const releaseFailedWrite = (write: { changesData: boolean }) => {
-        if (state.inflightWrite !== write) return
+        // A snapshot already consumed the marker; the edit it left is real.
+        if (
+            state.inflightLocalState === undefined ||
+            state.inflightWrite !== write
+        ) {
+            return
+        }
         state.inflightWrite = undefined
         state.waitingForUpdate = false
         state.inflightLocalState = undefined
