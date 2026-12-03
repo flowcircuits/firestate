@@ -18,8 +18,22 @@ vi.mock('firebase/firestore', async () => {
     return buildFirestoreMock(actual as unknown as Record<string, unknown>)
 })
 
-import { FieldPath } from 'firebase/firestore'
-import type { DocumentHandle, CollectionHandle, UpdateOptions } from '../types'
+import {
+    FieldPath,
+    Timestamp,
+    arrayUnion,
+    increment,
+    limit,
+    orderBy,
+    type QueryConstraint,
+    type WithFieldValue,
+} from 'firebase/firestore'
+import type {
+    CollectionHandle,
+    DeepPartial,
+    DocumentHandle,
+    UpdateOptions,
+} from '../types'
 import { createHarness, type Harness } from './test-harness'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
@@ -29,6 +43,10 @@ import { createStore, type FirestateStore } from '../core/store'
 interface Data {
     f: string
     remote: number
+    tags?: string[]
+    at?: Timestamp
+    list?: Timestamp[]
+    samples?: number[]
 }
 
 const docDef = defineDocument<Data>({ collection: 'docs', id: 'd1' })
@@ -80,15 +98,16 @@ const setup = (kind: 'document' | 'collection') => {
             h.fireCollectionSnapshot({ X: data }, { hasPendingWrites: pending })
         }
     }
-    const update = (f: string) => {
+    const edit = (diff: WithFieldValue<DeepPartial<Data>>) => {
         if (kind === 'document') {
             const handle = sub.getHandle() as DocumentHandle<Data>
-            handle.update({ f })
+            handle.update(diff)
         } else {
             const handle = sub.getHandle() as CollectionHandle<Data>
-            handle.update({ X: { f } })
+            handle.update({ X: diff })
         }
     }
+    const update = (f: string) => edit({ f })
     const data = () => {
         const value = sub.getState().data
         return kind === 'document'
@@ -104,7 +123,7 @@ const setup = (kind: 'document' | 'collection') => {
             kind === 'document' ? commit.fieldArgs : commit.ops?.[0]?.fieldArgs
         expect(args).toEqual([new FieldPath('f'), f])
     }
-    return { sub, snapshot, update, data, expectWrite }
+    return { sub, snapshot, edit, update, data, expectWrite }
 }
 
 describe.each(['document', 'collection'] as const)(
@@ -168,6 +187,17 @@ describe.each(['document', 'collection'] as const)(
                 const first = sub.sync()
                 await h.flushMicrotasks()
                 expectWrite('B')
+                const echoB = () => snapshot({ f: 'B', remote: 1 }, true)
+                // Like Firestore, queue the echo on a timer before the write
+                // resolves.
+                const echoed =
+                    acked &&
+                    new Promise<void>((resolve) =>
+                        setTimeout(() => {
+                            echoB()
+                            resolve()
+                        }, 0)
+                    )
                 if (acked) {
                     h.resolveNextCommit()
                     await first
@@ -181,7 +211,11 @@ describe.each(['document', 'collection'] as const)(
                 expect(data().f).toBe('A')
                 expect(sub.getState().isSynced).toBe(false)
 
-                snapshot({ f: 'B', remote: 1 }, !acked)
+                if (echoed) {
+                    await echoed
+                } else {
+                    echoB()
+                }
                 expect(data()).toMatchObject({ f: 'A', remote: 1 })
                 expect(sub.getState().isSynced).toBe(false)
 
@@ -228,6 +262,141 @@ describe.each(['document', 'collection'] as const)(
             expect(data()).toMatchObject({ f: 'A', remote: 1 })
             expect(sub.getState().isSynced).toBe(true)
             expect(h.commitCount()).toBe(2)
+        })
+
+        it.each(
+            ['acknowledged', 'still in flight', 'rejected later'].flatMap(
+                (outcome) => [
+                    [outcome, false],
+                    [outcome, true],
+                ]
+            )
+        )(
+            'drops an edit back to the snapshot after a no-op transform (%s, later edit: %s)',
+            async (outcome, laterEdit) => {
+                const { sub, snapshot, edit, update, data, expectWrite } =
+                    setup(kind)
+
+                snapshot({ f: 'A', remote: 0, tags: ['A'] })
+                // arrayUnion of a present element changes no data, so
+                // Firestore raises no listener event for this write.
+                edit({ tags: arrayUnion('A') })
+                const first = sub.sync()
+                await h.flushMicrotasks()
+                if (outcome === 'acknowledged') {
+                    h.resolveNextCommit()
+                    await first
+                }
+
+                edit({ tags: ['A'] })
+                await sub.sync()
+                expect(sub.getState().isSynced).toBe(true)
+                if (outcome === 'rejected later') {
+                    h.rejectNextCommit('permission-denied')
+                    await first
+                    expect(sub.getState().isSynced).toBe(true)
+                }
+
+                // A later remote value stays, and no stale write goes out:
+                // a later edit sends only its own field.
+                if (laterEdit) update('C')
+                snapshot({ f: 'A', remote: 0, tags: ['REMOTE'] })
+                if (outcome === 'still in flight') {
+                    h.resolveNextCommit()
+                    await first
+                }
+                const next = sub.sync()
+                await h.flushMicrotasks()
+                if (laterEdit) {
+                    expectWrite('C')
+                    h.resolveNextCommit()
+                }
+                await next
+                expect(data().tags).toEqual(['REMOTE'])
+                expect(sub.getState().isSynced).toBe(!laterEdit)
+                expect(h.commitCount()).toBe(laterEdit ? 2 : 1)
+            }
+        )
+
+        it.each([
+            ['a timestamp', (ns: number) => ({ at: new Timestamp(0, ns) })],
+            [
+                'an array of timestamps',
+                (ns: number) => ({ list: [new Timestamp(0, ns)] }),
+            ],
+        ])(
+            'does not re-send an edit back over a later remote value when a write of %s got no echo',
+            async (_, value) => {
+                const { sub, snapshot, edit, data } = setup(kind)
+
+                snapshot({ f: 'A', remote: 0, ...value(1000) })
+                // Firestore stores timestamps to the microsecond, so this
+                // write leaves the stored value as it is and gets no echo.
+                edit(value(1001))
+                const first = sub.sync()
+                await h.flushMicrotasks()
+                h.resolveNextCommit()
+                await first
+
+                edit(value(1000))
+                await sub.sync()
+                expect(h.commitCount()).toBe(1)
+
+                snapshot({ f: 'A', remote: 0, ...value(5000) })
+                await sub.sync()
+                expect(data()).toMatchObject(value(5000))
+                expect(sub.getState().isSynced).toBe(true)
+                expect(h.commitCount()).toBe(1)
+            }
+        )
+
+        it('drops an edit back to the snapshot after a no-op transform beside an unchanged NaN', async () => {
+            const { sub, snapshot, edit, data } = setup(kind)
+
+            // A diff reports the unchanged NaN as changed, but the write
+            // leaves it as it is.
+            snapshot({ f: 'A', remote: 0, tags: ['A'], samples: [NaN] })
+            edit({ tags: arrayUnion('A') })
+            const first = sub.sync()
+            await h.flushMicrotasks()
+            h.resolveNextCommit()
+            await first
+
+            edit({ tags: ['A'] })
+            await sub.sync()
+            expect(sub.getState().isSynced).toBe(true)
+
+            snapshot({ f: 'A', remote: 0, tags: ['REMOTE'], samples: [NaN] })
+            await sub.sync()
+            expect(data().tags).toEqual(['REMOTE'])
+            expect(sub.getState().isSynced).toBe(true)
+        })
+
+        it('keeps an undo of a transform whose echo arrives before the next sync', async () => {
+            const { sub, snapshot, edit, data } = setup(kind)
+
+            snapshot({ f: 'A', remote: 0 })
+            edit({ remote: increment(1) })
+            const first = sub.sync()
+            await h.flushMicrotasks()
+            await store.undoManager.undo()
+            snapshot({ f: 'A', remote: 1 }, true)
+            expect(data().remote).toBe(0)
+            expect(sub.getState().isSynced).toBe(false)
+
+            h.resolveNextCommit()
+            await first
+            const second = sub.sync()
+            await h.flushMicrotasks()
+            const [commit] = h.pendingCommits()
+            assert(commit)
+            const args =
+                kind === 'document'
+                    ? commit.fieldArgs
+                    : commit.ops?.[0]?.fieldArgs
+            expect(args).toEqual([new FieldPath('remote'), 0])
+            h.resolveNextCommit()
+            await second
         })
 
         it('exits without a write after an undo with no write in flight', async () => {
@@ -280,3 +449,63 @@ describe('document undo of a delete that is in flight', () => {
         expect(h.commitCount()).toBe(2)
     })
 })
+
+describe.each([
+    ['the whole collection', []],
+    ['a limited query', [orderBy('remote'), limit(1)]],
+] as [string, QueryConstraint[]][])(
+    'collection undo of an add while the add is in flight, for %s',
+    (_, queryConstraints) => {
+        it('writes the removal only when the query is sure to echo the add', async () => {
+            const sub = createCollectionSubscription({
+                store,
+                definition: itemsDef,
+                queryConstraints,
+                onPushUndo: push,
+            })
+            stop = sub.stop
+            sub.load()
+            const handle = () => sub.getHandle() as CollectionHandle<Data>
+            const docs = () => sub.getState().data as Record<string, Data>
+            const isWholeCollection = queryConstraints.length === 0
+
+            h.fireCollectionSnapshot({ X: { f: 'A', remote: 0 } })
+            // With limit(1), Y falls outside the query, so its creation gets
+            // no echo.
+            handle().add('Y', { f: 'A', remote: 1 })
+            const first = sub.sync()
+            await h.flushMicrotasks()
+            h.resolveNextCommit()
+            await first
+
+            await store.undoManager.undo()
+            await sub.sync()
+            expect(h.commitCount()).toBe(1)
+            expect(sub.getState().isSynced).toBe(!isWholeCollection)
+
+            if (isWholeCollection) {
+                // The echo of the add: the undo stays and deletes Y.
+                h.fireCollectionSnapshot(
+                    { X: { f: 'A', remote: 0 }, Y: { f: 'A', remote: 1 } },
+                    { hasPendingWrites: true }
+                )
+                expect(docs().Y).toBeUndefined()
+                const second = sub.sync()
+                await h.flushMicrotasks()
+                expect(h.pendingCommits()[0]?.ops).toMatchObject([
+                    { type: 'delete' },
+                ])
+                h.resolveNextCommit()
+                await second
+            } else {
+                // Another client deletes X, so the unchanged Y enters the
+                // query. Y must stay, with no write.
+                h.fireCollectionSnapshot({ Y: { f: 'A', remote: 1 } })
+                await sub.sync()
+                expect(docs().Y).toMatchObject({ f: 'A', remote: 1 })
+                expect(sub.getState().isSynced).toBe(true)
+                expect(h.commitCount()).toBe(1)
+            }
+        })
+    }
+)

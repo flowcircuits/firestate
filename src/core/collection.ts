@@ -23,6 +23,7 @@ import type {
 } from '../types'
 import type { FirestateStore } from './store'
 import { getSnapshotBatcher } from './snapshot-batcher'
+import { diffCertainlyChangesData } from '../utils/write-effect'
 import {
     applyDiff,
     applyOverridesAtPaths,
@@ -189,6 +190,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     } = definition
 
     const isReadOnly = readOnly ?? definitionReadOnly ?? false
+    const isWholeCollection =
+        !definitionConstraints?.length && !extraConstraints?.length
     // Prefer the caller-resolved path. Fall back to a string `definition.path`
     // for ergonomic direct use; if both are missing, the caller forgot to
     // resolve a function path.
@@ -538,11 +541,25 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         const syncState = state.syncState
 
         if (isDeepEqual(state.localState, syncState)) {
-            // A write in flight moves the server off syncState, so the edit
-            // stays pending. Its echo's rebase measures the edit against the
-            // submitted payload; the next sync writes it.
-            if (state.inflightLocalState !== undefined) return
+            // A batch in flight that certainly changes the query result moves
+            // the server off syncState, so the edit stays pending (see
+            // document.ts). A created document reaches a filtered, ordered or
+            // limited query only if it matches, so only a query of the whole
+            // collection is sure to echo it.
+            const inflight = state.inflightLocalState
+            if (inflight !== undefined) {
+                const submitted = computeDiff(syncState, inflight)
+                const echoed = isWholeCollection
+                    ? submitted
+                    : Object.fromEntries(
+                          Object.entries(submitted).filter(([id]) =>
+                              Object.hasOwn(syncState, id)
+                          )
+                      )
+                if (diffCertainlyChangesData(echoed)) return
+            }
             state.localState = undefined
+            state.inflightLocalState = undefined
             notify()
             return
         }

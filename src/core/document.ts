@@ -21,6 +21,7 @@ import type {
 } from '../types'
 import type { FirestateStore } from './store'
 import { getSnapshotBatcher } from './snapshot-batcher'
+import { diffCertainlyChangesData } from '../utils/write-effect'
 import {
     applyDiff,
     applyOverridesAtPaths,
@@ -491,11 +492,21 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // the path that an undo-of-pending-local takes: the inverse update
         // brings localState back to syncState, and we exit without a write.
         if (state.syncState && isDeepEqual(state.localState, state.syncState)) {
-            // A write in flight (a delete too) moves the server off syncState,
-            // so the edit stays pending. Its echo's rebase measures the edit
-            // against the submitted payload; the next sync writes it.
-            if (state.inflightLocalState !== undefined) return
+            // A write in flight that certainly changes data (a delete too)
+            // moves the server off syncState, so the edit stays pending. Its
+            // echo's rebase measures the edit against the submitted payload;
+            // the next sync writes it. A write that may change nothing gets
+            // no echo, so it does not hold the edit (diffCertainlyChangesData).
+            const inflight = state.inflightLocalState
+            if (inflight === null) return
+            if (
+                inflight !== undefined &&
+                diffCertainlyChangesData(computeDiff(state.syncState, inflight))
+            ) {
+                return
+            }
             state.localState = undefined
+            state.inflightLocalState = undefined
             notify()
             return
         }
