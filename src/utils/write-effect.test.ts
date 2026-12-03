@@ -13,6 +13,7 @@ import { diffCertainlyChangesData } from './write-effect'
 
 class AppTimestamp extends Timestamp {}
 class AppGeoPoint extends GeoPoint {}
+class AppArray<T> extends Array<T> {}
 
 // The stored data each diff is written over.
 const baseline = {
@@ -82,6 +83,17 @@ describe('diffCertainlyChangesData', () => {
             { place: new AppGeoPoint(1, 2) },
         ],
         ['an object the SDK cannot store', { f: new (class Custom {})() }],
+        [
+            'a compat value the SDK unwraps',
+            { list: [{ _delegate: { a: 1, b: 2 } }] },
+        ],
+        ['a compat reference', { f: { _delegate: 'A' } }],
+        ['an array subclass', { tags: AppArray.from(['A', 'B']) }],
+        ['a timestamp with fractional seconds', { at: new Timestamp(10.5, 0) }],
+        [
+            "a Date outside Firestore's range",
+            { at: new Date('+010000-01-01T00:00:00.000Z') },
+        ],
         ['deleteField() of a missing field', { g: deleteField() }],
         [
             'deleteField() inside a Firestore value',

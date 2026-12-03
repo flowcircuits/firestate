@@ -15,13 +15,19 @@ const hasIsEqual = (
     'isEqual' in value &&
     typeof value.isEqual === 'function'
 
+const isDelegating = (value: unknown): boolean =>
+    value !== null && typeof value === 'object' && '_delegate' in value
+
 const ownValue = (record: Record<string, unknown>, key: string): unknown =>
     Object.hasOwn(record, key) ? record[key] : undefined
 
 // Firestore stores a time as an instant to the microsecond, whatever its
-// JavaScript class.
-const storedInstant = (time: Timestamp | Date): string => {
+// JavaScript class. A time with fractional parts has no exact instant here.
+const storedInstant = (time: Timestamp | Date): string | undefined => {
     const at = time instanceof Date ? Timestamp.fromDate(time) : time
+    if (!Number.isInteger(at.seconds) || !Number.isInteger(at.nanoseconds)) {
+        return undefined
+    }
     return `${at.seconds}.${Math.floor(at.nanoseconds / 1000)}`
 }
 
@@ -35,12 +41,14 @@ const storedInstant = (time: Timestamp | Date): string => {
  */
 const storesDifferently = (written: unknown, stored: unknown): boolean => {
     if (written === undefined) return false
+    // The SDK writes an object's `_delegate` in its place (compat values), so
+    // such an object can store the same data as anything.
+    if (isDelegating(written)) return false
     if (stored === undefined) return true
     if (written instanceof Timestamp || written instanceof Date) {
-        return (
-            !(stored instanceof Timestamp) ||
-            storedInstant(written) !== storedInstant(stored)
-        )
+        if (!(stored instanceof Timestamp)) return true
+        const instant = storedInstant(written)
+        return instant !== undefined && instant !== storedInstant(stored)
     }
     if (typeof written === 'number') {
         if (typeof stored !== 'number') return true
@@ -49,6 +57,9 @@ const storesDifferently = (written: unknown, stored: unknown): boolean => {
             : written !== stored
     }
     if (Array.isArray(written)) {
+        // Firestore reads an array through its iterator, which a subclass
+        // can change.
+        if (Object.getPrototypeOf(written) !== Array.prototype) return false
         if (!Array.isArray(stored) || written.length !== stored.length) {
             return true
         }
@@ -93,9 +104,22 @@ const storesDifferently = (written: unknown, stored: unknown): boolean => {
  * that path, and `deleteField()` only for a field that exists there through
  * plain maps. A FieldValue transform (`arrayUnion`, `arrayRemove`,
  * `increment`, `serverTimestamp`) does not count: some leave the value as it
- * is.
+ * is. A value the check cannot read (a Date out of Firestore's range, for
+ * example) makes the write uncertain; the write itself then reports the
+ * error.
  */
 export const diffCertainlyChangesData = (
+    diff: Record<string, unknown>,
+    baseline: unknown
+): boolean => {
+    try {
+        return certainlyChanges(diff, baseline)
+    } catch {
+        return false
+    }
+}
+
+const certainlyChanges = (
     diff: Record<string, unknown>,
     baseline: unknown
 ): boolean =>
@@ -108,8 +132,12 @@ export const diffCertainlyChangesData = (
                 DELETE_FIELD.isEqual(value)
             )
         }
-        if (isMap(value) && Object.keys(value).length > 0) {
-            return diffCertainlyChangesData(value, stored)
+        if (
+            isMap(value) &&
+            !isDelegating(value) &&
+            Object.keys(value).length > 0
+        ) {
+            return certainlyChanges(value, stored)
         }
         return storesDifferently(value, stored)
     })

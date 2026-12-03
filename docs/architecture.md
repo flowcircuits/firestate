@@ -351,12 +351,14 @@ but Firestore stores data, so the check compares in Firestore's terms: a
 `Timestamp` of any class and a `Date` compare as microsecond instants, `NaN`
 equals `NaN`, `undefined` is not stored, and an array hole or `undefined` in an
 array is `null`. Any other Firestore value counts only against one of the same
-class, because a subclass may store the same data. A FieldValue transform (for
-example `arrayUnion` of a present element) never counts, and for a collection
-query with constraints neither does a created document (it may never enter the
-query). `sync()` judges this once, from the write's own diff, when it sends the
-write: the clone it keeps for the rebase turns some values, such as a `Date`,
-into maps.
+class, because a subclass may store the same data. A value the SDK may convert
+or that the check cannot read (a compat wrapper, an array subclass, a time with
+fractional parts, a `Date` out of range) never counts. A FieldValue transform
+(for example `arrayUnion` of a present element) never counts, and for a
+collection query with constraints neither does a created document (it may never
+enter the query). `sync()` judges this once, from the write's own diff, when it
+sends the write: the clone it keeps for the rebase turns some values, such as a
+`Date`, into maps.
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the
