@@ -498,7 +498,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
 
         const wasSetOperation = state.isSetOperation
-        state.isSetOperation = false
+        // Keep the explicit set intent until it is absorbed by a snapshot.
+        // A missing snapshot during this write must not mistake it for a
+        // field edit and discard an intentional creation/restore.
 
         // A creation occurs when there's no server state to diff against —
         // either the user explicitly called set() to create the document, or
@@ -634,6 +636,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 : replaceEqualDeep(currentLocal, rebasedLocalState)
         }
 
+        if (state.localState === undefined) state.isSetOperation = false
+
         if (minLoadTimeElapsed) {
             state.isLoading = false
         }
@@ -653,18 +657,21 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     // commonly use that state to render a "create" UI. Clear loading and
     // leave error undefined; data will be undefined via getMergedData().
     const handleMissingDocument = () => {
+        const wasExisting = state.syncState !== undefined
         state.syncState = undefined
         state.error = undefined
         // Drop any committed-write record: it described a now-deleted doc and
         // must not be matched against a future recreation snapshot.
         state.committedWrite = undefined
 
-        // The only localState that should clear when the doc goes missing is
-        // our own pending-delete marker. Any other pending edits (object
-        // value) represent the user's intent to recreate the doc — the next
-        // sync() will issue a setDoc against the now-missing doc and create
-        // it from scratch.
-        if (state.localState === null) {
+        // A remote delete wins over pending field edits, just as it does for
+        // collections. Otherwise update undo/redo would still see current data
+        // and the next sync would recreate it. Preserve explicit set/restore
+        // intent and local creations that have never had a server baseline.
+        if (
+            state.localState === null ||
+            (wasExisting && !state.isSetOperation)
+        ) {
             state.localState = undefined
             state.isSetOperation = false
             if (autosaveTimeout) {

@@ -363,5 +363,12 @@ Subscriptions push undo actions eagerly when local mutations are made. Grouped
 actions with the same `groupId` are merged. Undo applies grouped actions from
 newest to oldest; redo applies them from oldest to newest.
 
+Field-edit undo/redo skips documents that are no longer in the subscription's
+current data after a remote deletion (or removal from a collection query).
+Surviving documents in the same entry or group still replay. Remote deletion
+also drops pending document field edits, so they cannot become creates on the
+next sync. Explicit creation and undo of a local delete still restore documents;
+field edits to a local-only creation remain undoable before its first sync.
+
 Undo state is local to the current store/client. It does not sync through
 Firestore.
