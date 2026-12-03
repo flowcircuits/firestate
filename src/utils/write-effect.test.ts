@@ -45,7 +45,7 @@ describe('diffCertainlyChangesData', () => {
             { at: new AppTimestamp(11, 0) },
         ],
         ['NaN over a number', { n: NaN }],
-        ['a vector', { v: vector([1, 2]) }],
+        ['a vector over a string', { f: vector([1, 2]) }],
         ['a new GeoPoint', { geo: new GeoPoint(1, 2) }],
         ['an empty map over a value', { f: {} }],
         ['deleteField()', { f: deleteField() }],
@@ -89,6 +89,28 @@ describe('diffCertainlyChangesData', () => {
         ],
         ['a compat reference', { f: { _delegate: 'A' } }],
         ['an array subclass', { tags: AppArray.from(['A', 'B']) }],
+        [
+            'an array with its own iterator',
+            {
+                tags: Object.assign(['A', 'B'], {
+                    [Symbol.iterator]: ['A'].values.bind(['A']),
+                }),
+            },
+        ],
+        ['a different vector', { v: vector([1, 2]) }],
+        [
+            'a vector with its own toArray',
+            { v: Object.assign(vector([2]), { toArray: () => [1] }) },
+        ],
+        [
+            'a GeoPoint with string coordinates',
+            {
+                place: new GeoPoint(
+                    '1' as unknown as number,
+                    '2' as unknown as number
+                ),
+            },
+        ],
         ['a timestamp with fractional seconds', { at: new Timestamp(10.5, 0) }],
         [
             "a Date outside Firestore's range",

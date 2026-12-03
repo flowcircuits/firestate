@@ -57,9 +57,14 @@ const storesDifferently = (written: unknown, stored: unknown): boolean => {
             : written !== stored
     }
     if (Array.isArray(written)) {
-        // Firestore reads an array through its iterator, which a subclass
-        // can change.
-        if (Object.getPrototypeOf(written) !== Array.prototype) return false
+        // Firestore reads an array through its iterator, which a subclass or
+        // an own iterator can change.
+        if (
+            Object.getPrototypeOf(written) !== Array.prototype ||
+            Object.hasOwn(written, Symbol.iterator)
+        ) {
+            return false
+        }
         if (!Array.isArray(stored) || written.length !== stored.length) {
             return true
         }
@@ -85,16 +90,10 @@ const storesDifferently = (written: unknown, stored: unknown): boolean => {
         return written !== stored
     }
     // Any other Firestore value (a GeoPoint, Bytes, a reference, a vector)
-    // compares only with one of the same class; a subclass may store the same
-    // data. A value that does not equal itself, such as a vector that holds
-    // NaN, may be stored as it is. The SDK rejects any other object.
-    if (!hasIsEqual(written)) return false
-    if (!hasIsEqual(stored)) return true
-    return (
-        Object.getPrototypeOf(written) === Object.getPrototypeOf(stored) &&
-        written.isEqual(written) === true &&
-        written.isEqual(stored) === false
-    )
+    // writes data that its JavaScript comparison may not show (coordinates
+    // given as strings, an overridden toArray, a subclass), so it counts only
+    // as a change of type. The SDK rejects any other object.
+    return hasIsEqual(written) && !hasIsEqual(stored)
 }
 
 /**
