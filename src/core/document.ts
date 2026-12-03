@@ -478,9 +478,11 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     }
 
     // A failed write sends nothing. If it is still the last write sync() sent,
-    // no write is in flight any more, so an edit that sync() kept for its echo
-    // and that matches syncState needs no write. A newer write, a newer delete
-    // too, keeps its marker and the edit it holds.
+    // no write is in flight any more, so an edit that sync() held for its echo
+    // and that matches syncState needs no write: sync() drops such an edit when
+    // no write is in flight. Any other edit stays, as before: an earlier write
+    // may have succeeded without a snapshot yet, so syncState can be stale. A
+    // newer write, a newer delete too, keeps its marker and the edit it holds.
     const releaseFailedWrite = (write: { changesData: boolean }) => {
         // A snapshot already consumed the marker; the edit it left is real.
         if (
@@ -492,7 +494,11 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         state.inflightWrite = undefined
         state.waitingForUpdate = false
         state.inflightLocalState = undefined
-        if (state.syncState && isDeepEqual(state.localState, state.syncState)) {
+        if (
+            state.editHeldForEcho &&
+            state.syncState &&
+            isDeepEqual(state.localState, state.syncState)
+        ) {
             state.localState = undefined
         }
     }

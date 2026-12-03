@@ -634,8 +634,10 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         } catch (error) {
             console.error('Collection sync failed:', error)
             // A failed batch that still owns the in-flight marker releases it,
-            // and an edit kept for its echo that matches syncState (see
-            // releaseFailedWrite in document.ts).
+            // and an edit that matches syncState (see releaseFailedWrite in
+            // document.ts). Unlike a document's set, no collection edit
+            // outlives the next snapshot when it matches syncState, so
+            // dropping it now gives the same result.
             if (state.inflightLocalState === committing) {
                 state.inflightLocalState = undefined
                 if (isDeepEqual(state.localState, state.syncState)) {

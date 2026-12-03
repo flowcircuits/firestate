@@ -742,6 +742,38 @@ describe('document undo of a second delete while the first delete fails', () => 
     })
 })
 
+describe('document undo of a second delete while the first delete succeeds', () => {
+    it('keeps the restore when the second delete fails', async () => {
+        const { sub, snapshot, data } = setup('document')
+
+        snapshot({ f: 'A', remote: 0 })
+        ;(sub.getHandle() as DocumentHandle<Data>).delete()
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        const second = sub.sync()
+        await h.flushMicrotasks()
+        await store.undoManager.undo()
+
+        // The first delete removes the document before any snapshot shows
+        // it, so the last snapshot is stale and the restore is still needed.
+        h.resolveNextCommit()
+        await first
+        h.rejectNextCommit('permission-denied')
+        await second
+        h.fireDocConfirmed(null)
+        expect(data()).toEqual({ f: 'A', remote: 0 })
+
+        const third = sub.sync()
+        await h.flushMicrotasks()
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.kind).toBe('set')
+        expect(commit.data).toEqual({ f: 'A', remote: 0 })
+        h.resolveNextCommit()
+        await third
+    })
+})
+
 describe('document set rejected after a missing snapshot', () => {
     it('is not sent again by autosave', async () => {
         useAutosave()
