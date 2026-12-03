@@ -491,8 +491,11 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // the path that an undo-of-pending-local takes: the inverse update
         // brings localState back to syncState, and we exit without a write.
         if (state.syncState && isDeepEqual(state.localState, state.syncState)) {
+            // A write in flight (a delete too) moves the server off syncState,
+            // so the edit stays pending. Its echo's rebase measures the edit
+            // against the submitted payload; the next sync writes it.
+            if (state.inflightLocalState !== undefined) return
             state.localState = undefined
-            state.inflightLocalState = undefined
             notify()
             return
         }

@@ -1,4 +1,13 @@
-import { vi, describe, it, expect, beforeEach, afterEach, assert } from 'vitest'
+import {
+    vi,
+    describe,
+    it,
+    expect,
+    beforeEach,
+    afterEach,
+    assert,
+    onTestFinished,
+} from 'vitest'
 
 vi.mock('firebase/firestore', async () => {
     const actual =
@@ -10,7 +19,7 @@ vi.mock('firebase/firestore', async () => {
 })
 
 import { FieldPath } from 'firebase/firestore'
-import type { DocumentHandle, CollectionHandle } from '../types'
+import type { DocumentHandle, CollectionHandle, UpdateOptions } from '../types'
 import { createHarness, type Harness } from './test-harness'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
@@ -37,63 +46,65 @@ beforeEach(() => {
 
 afterEach(() => stop())
 
+const push = (undo: () => void, redo: () => void, options?: UpdateOptions) =>
+    store.undoManager.push({ undo, redo, groupId: options?.undoGroupId })
+
+const setup = (kind: 'document' | 'collection') => {
+    const sub =
+        kind === 'document'
+            ? createDocumentSubscription({
+                  store,
+                  definition: docDef,
+                  onPushUndo: push,
+              })
+            : createCollectionSubscription({
+                  store,
+                  definition: itemsDef,
+                  onPushUndo: push,
+              })
+    stop = sub.stop
+    sub.load()
+    const snapshot = (data: Data, pending = false) => {
+        if (kind === 'document') {
+            h.fireDocSnapshot(data, { hasPendingWrites: pending })
+        } else {
+            h.fireCollectionSnapshot({ X: data }, { hasPendingWrites: pending })
+        }
+    }
+    const update = (f: string) => {
+        if (kind === 'document') {
+            const handle = sub.getHandle() as DocumentHandle<Data>
+            handle.update({ f })
+        } else {
+            const handle = sub.getHandle() as CollectionHandle<Data>
+            handle.update({ X: { f } })
+        }
+    }
+    const data = () => {
+        const value = sub.getState().data
+        return kind === 'document'
+            ? (value as Data)
+            : (value as Record<string, Data>).X!
+    }
+    const expectWrite = (f: string) => {
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.kind).toBe(kind === 'document' ? 'update' : 'batch')
+        if (kind === 'collection') expect(commit.ops).toHaveLength(1)
+        const args =
+            kind === 'document' ? commit.fieldArgs : commit.ops?.[0]?.fieldArgs
+        expect(args).toEqual([new FieldPath('f'), f])
+    }
+    return { sub, snapshot, update, data, expectWrite }
+}
+
 describe.each(['document', 'collection'] as const)(
     '%s edits before a write listener echo',
     (kind) => {
         it.each(['A', 'C'])(
             'keeps the newer %s edit dirty and writes it on the next sync',
             async (latest) => {
-                const sub =
-                    kind === 'document'
-                        ? createDocumentSubscription({
-                              store,
-                              definition: docDef,
-                          })
-                        : createCollectionSubscription({
-                              store,
-                              definition: itemsDef,
-                          })
-                stop = sub.stop
-                sub.load()
-                const snapshot = (data: Data, pending = false) => {
-                    if (kind === 'document') {
-                        h.fireDocSnapshot(data, { hasPendingWrites: pending })
-                    } else {
-                        h.fireCollectionSnapshot(
-                            { X: data },
-                            { hasPendingWrites: pending }
-                        )
-                    }
-                }
-                const update = (f: string) => {
-                    if (kind === 'document') {
-                        const handle = sub.getHandle() as DocumentHandle<Data>
-                        handle.update({ f })
-                    } else {
-                        const handle = sub.getHandle() as CollectionHandle<Data>
-                        handle.update({ X: { f } })
-                    }
-                }
-                const data = () => {
-                    const value = sub.getState().data
-                    return kind === 'document'
-                        ? (value as Data)
-                        : (value as Record<string, Data>).X!
-                }
-                const expectWrite = (f: string) => {
-                    const [commit] = h.pendingCommits()
-                    assert(commit)
-                    expect(commit.kind).toBe(
-                        kind === 'document' ? 'update' : 'batch'
-                    )
-                    if (kind === 'collection')
-                        expect(commit.ops).toHaveLength(1)
-                    const args =
-                        kind === 'document'
-                            ? commit.fieldArgs
-                            : commit.ops?.[0]?.fieldArgs
-                    expect(args).toEqual([new FieldPath('f'), f])
-                }
+                const { sub, snapshot, update, data, expectWrite } = setup(kind)
 
                 snapshot({ f: 'A', remote: 0 })
                 update('B')
@@ -129,3 +140,141 @@ describe.each(['document', 'collection'] as const)(
         )
     }
 )
+
+describe.each(['document', 'collection'] as const)(
+    '%s sync() of an edit back to the snapshot value',
+    (kind) => {
+        it.each([
+            ['in flight', false],
+            ['acknowledged', true],
+        ])(
+            'keeps the edit while the write is %s with no echo, then writes it',
+            async (_, acked) => {
+                const { sub, snapshot, update, data, expectWrite } = setup(kind)
+
+                snapshot({ f: 'A', remote: 0 })
+                update('B')
+                const first = sub.sync()
+                await h.flushMicrotasks()
+                expectWrite('B')
+                if (acked) {
+                    h.resolveNextCommit()
+                    await first
+                }
+
+                // A equals the last snapshot, but the server is moving to B.
+                // This sync() runs before the echo of B and must not drop A.
+                update('A')
+                await sub.sync()
+                expect(h.commitCount()).toBe(1)
+                expect(data().f).toBe('A')
+                expect(sub.getState().isSynced).toBe(false)
+
+                snapshot({ f: 'B', remote: 1 }, !acked)
+                expect(data()).toMatchObject({ f: 'A', remote: 1 })
+                expect(sub.getState().isSynced).toBe(false)
+
+                if (!acked) {
+                    h.resolveNextCommit()
+                    await first
+                }
+                const second = sub.sync()
+                await h.flushMicrotasks()
+                expectWrite('A')
+                h.resolveNextCommit()
+                await second
+                snapshot({ f: 'A', remote: 1 })
+                expect(data()).toMatchObject({ f: 'A', remote: 1 })
+                expect(sub.getState().isSynced).toBe(true)
+                await sub.sync()
+                expect(h.commitCount()).toBe(2)
+            }
+        )
+
+        it('writes the edit with autosave when the echo is slower than the delay', async () => {
+            vi.useFakeTimers()
+            onTestFinished(() => {
+                vi.useRealTimers()
+            })
+            store = createStore({ firestore: {} as never, autosave: 1000 })
+            const { sub, snapshot, update, data, expectWrite } = setup(kind)
+
+            snapshot({ f: 'A', remote: 0 })
+            update('B')
+            await vi.advanceTimersByTimeAsync(1000)
+            expectWrite('B')
+
+            update('A')
+            await vi.advanceTimersByTimeAsync(1000)
+            expect(h.commitCount()).toBe(1)
+
+            snapshot({ f: 'B', remote: 1 }, true)
+            h.resolveNextCommit()
+            await vi.advanceTimersByTimeAsync(1000)
+            expect(data().f).toBe('A')
+            expectWrite('A')
+
+            h.resolveNextCommit()
+            await vi.advanceTimersByTimeAsync(0)
+            snapshot({ f: 'A', remote: 1 })
+            await vi.advanceTimersByTimeAsync(1000)
+            expect(data()).toMatchObject({ f: 'A', remote: 1 })
+            expect(sub.getState().isSynced).toBe(true)
+            expect(h.commitCount()).toBe(2)
+        })
+
+        it('exits without a write after an undo with no write in flight', async () => {
+            const { sub, snapshot, update, data } = setup(kind)
+
+            snapshot({ f: 'A', remote: 0 })
+            update('B')
+            await store.undoManager.undo()
+            expect(data().f).toBe('A')
+            expect(sub.getState().isSynced).toBe(false)
+
+            await sub.sync()
+            expect(h.commitCount()).toBe(0)
+            expect(data().f).toBe('A')
+            expect(sub.getState().isSynced).toBe(true)
+        })
+    }
+)
+
+describe('document sync() of an undo while its delete is in flight', () => {
+    it('keeps the restore through the delete echo, then writes it', async () => {
+        const { sub, snapshot, data } = setup('document')
+
+        snapshot({ f: 'A', remote: 0 })
+        ;(sub.getHandle() as DocumentHandle<Data>).delete()
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        expect(h.pendingCommits()[0]?.kind).toBe('delete')
+
+        await store.undoManager.undo()
+        await sub.sync()
+        expect(h.commitCount()).toBe(1)
+        expect(sub.getState().isSynced).toBe(false)
+
+        h.fireDocSnapshot(null, { hasPendingWrites: true })
+        h.resolveNextCommit()
+        await first
+        expect(data()).toEqual({ f: 'A', remote: 0 })
+        expect(sub.getState().isSynced).toBe(false)
+
+        const second = sub.sync()
+        await h.flushMicrotasks()
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.kind).toBe('set')
+        expect(commit.data).toEqual({ f: 'A', remote: 0 })
+        h.resolveNextCommit()
+        await second
+        snapshot({ f: 'A', remote: 0 })
+        expect(data()).toEqual({ f: 'A', remote: 0 })
+        // A creation has no baseline to rebase onto, so the next sync clears
+        // the matching local copy without a write.
+        await sub.sync()
+        expect(sub.getState().isSynced).toBe(true)
+        expect(h.commitCount()).toBe(2)
+    })
+})

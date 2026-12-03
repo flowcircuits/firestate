@@ -538,6 +538,10 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         const syncState = state.syncState
 
         if (isDeepEqual(state.localState, syncState)) {
+            // A write in flight moves the server off syncState, so the edit
+            // stays pending. Its echo's rebase measures the edit against the
+            // submitted payload; the next sync writes it.
+            if (state.inflightLocalState !== undefined) return
             state.localState = undefined
             notify()
             return

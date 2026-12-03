@@ -316,6 +316,13 @@ returns a field to its previous snapshot value (`A → write B → edit A`). The
 echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
 
+`sync()` drops a `localState` equal to `syncState` without a write only when no
+write is in flight; this is how an undo inside the autosave window costs no
+write. While a write is in flight, the server is moving off `syncState`, so an
+edit back to it (or an undo of an in-flight delete) stays pending with no write.
+The echo's rebase then measures it against the submitted payload, and the next
+sync writes it.
+
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the
 inflight window) is what prevents a concurrent snapshot from leaving a pending
