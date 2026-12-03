@@ -644,6 +644,60 @@ describe.each([
     }
 )
 
+describe('collection no-op batches when the older one fails', () => {
+    it('sends a later edit without the undone transform', async () => {
+        const sub = createCollectionSubscription({
+            store,
+            definition: itemsDef,
+            onPushUndo: push,
+        })
+        stop = sub.stop
+        sub.load()
+        const handle = () => sub.getHandle() as CollectionHandle<Data>
+        const docs = () => sub.getState().data as Record<string, Data>
+        const stored = { f: 'A', remote: 0, tags: ['A'] }
+        h.fireCollectionSnapshot({ X: stored, Y: stored, Z: stored })
+
+        // arrayUnion of a present element changes no data, so neither batch
+        // gets an echo.
+        handle().update({ Y: { tags: arrayUnion('A') } })
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        handle().update({ Y: { tags: ['A'] }, X: { tags: arrayUnion('A') } })
+        const second = sub.sync()
+        await h.flushMicrotasks()
+        expect(
+            h.pendingCommits().map((commit) => commit.ops?.[0]?.ref)
+        ).toMatchObject([{ id: 'Y' }, { id: 'X' }])
+        handle().update({ X: { tags: ['A'] } })
+        await sub.sync()
+        expect(sub.getState().isSynced).toBe(true)
+
+        h.rejectNextCommit('permission-denied')
+        await first
+        h.resolveNextCommit()
+        await second
+
+        // A later edit to Z, then a collaborator's change to X.
+        handle().update({ Z: { f: 'B' } })
+        h.fireCollectionSnapshot({
+            X: { ...stored, tags: ['remote'] },
+            Y: stored,
+            Z: stored,
+        })
+        expect(docs().X?.tags).toEqual(['remote'])
+        const third = sub.sync()
+        await h.flushMicrotasks()
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.ops).toHaveLength(1)
+        expect(commit.ops?.[0]?.ref).toMatchObject({ id: 'Z' })
+        expect(commit.ops?.[0]?.fieldArgs).toEqual([new FieldPath('f'), 'B'])
+        h.resolveNextCommit()
+        await third
+    })
+})
+
 describe('collection undo of a transform synced before its echo', () => {
     it('restores the value when the echo comes after a later edit', async () => {
         const { sub, snapshot, edit, update, data } = setup('collection')

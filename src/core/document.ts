@@ -488,17 +488,23 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
     }
 
-    // A failed write sends nothing. If it is still the write in flight (no
-    // snapshot consumed it and no newer write replaced it), nothing is in
-    // flight any more, so the edit sync() held for its echo needs no write:
-    // it matches syncState, and sync() drops such an edit when no write is in
-    // flight. Any other edit stays, as before: an earlier write may have
-    // succeeded without a snapshot yet, so it may still be needed.
+    // A failed write sends nothing. A newer write whose echo is certain keeps
+    // its record: that echo will consume it, and the rebase needs its payload
+    // for an edit held for it or made after it. Any other record goes, as on
+    // master: a newer write that may change nothing gets no echo, so its
+    // payload would go stale and a later snapshot would be rebased against
+    // it. If the failed write was the one in flight and its held edit is
+    // still the current edit, that edit needs no write: it matches syncState,
+    // and sync() drops such an edit when no write is in flight. Any other
+    // edit stays: an earlier write may have succeeded without a snapshot yet.
     const releaseFailedWrite = (write: InflightWrite<TData>) => {
-        if (state.inflight !== write) return
+        const current = state.inflight
+        if (current !== write && current?.changesData) return
         state.inflight = undefined
         state.waitingForUpdate = false
-        if (state.localState === write.heldEdit) state.localState = undefined
+        if (current === write && state.localState === write.heldEdit) {
+            state.localState = undefined
+        }
     }
 
     const sync = async () => {

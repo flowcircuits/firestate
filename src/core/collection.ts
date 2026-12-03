@@ -641,12 +641,13 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             state.committedWrite = committing
         } catch (error) {
             console.error('Collection sync failed:', error)
-            // A failed batch that is still in flight releases itself and the
-            // edit sync() held for its echo (see releaseFailedWrite in
-            // document.ts).
-            if (state.inflight === write) {
+            // Only a newer batch whose echo is certain keeps its record; the
+            // failed batch's own held edit needs no write (see
+            // releaseFailedWrite in document.ts).
+            const current = state.inflight
+            if (current === write || !current?.changesData) {
                 state.inflight = undefined
-                if (state.localState === write.heldEdit) {
+                if (current === write && state.localState === write.heldEdit) {
                     state.localState = undefined
                 }
             }

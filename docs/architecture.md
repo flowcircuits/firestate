@@ -328,13 +328,16 @@ that recreates the document.
 Each write `sync()` sends gets one in-flight record until a snapshot consumes it
 or it fails: its payload, whether it certainly changes data, and the exact
 `localState` object `sync()` held for its echo. Every decision about a held edit
-refers to that record and that object by identity. A failure releases only its
-own record, so a newer write keeps its record and its held edit. It drops the
-held edit only if that edit is still the current `localState`, which then
-matches the server. A later edit, such as an undo after a redo, is a new object,
-so it stays: an earlier write may have succeeded before a snapshot showed it.
-The missing-document snapshot schedules autosave only for the held edit, never
-for an edit that was already sent.
+refers to that record and that object by identity. A failure releases the
+in-flight record unless it belongs to a newer write whose echo is certain: that
+echo will consume it, and the rebase needs its payload. A newer write that may
+change nothing gets no echo, so its record goes, as on master, before its
+payload can go stale. A failed write that is still in flight drops its held edit
+only if that edit is still the current `localState`, which then matches the
+server. A later edit, such as an undo after a redo, is a new object, so it
+stays: an earlier write may have succeeded before a snapshot showed it. The
+missing-document snapshot schedules autosave only for the held edit, never for
+an edit that was already sent.
 
 A write certainly changes data when it sends a plain value or a `deleteField()`
 of a field that exists, or when it is a document delete. A write that leaves the
