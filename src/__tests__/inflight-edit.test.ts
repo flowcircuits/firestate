@@ -761,3 +761,27 @@ describe('document set rejected after a missing snapshot', () => {
         expect(h.commitCount()).toBe(1)
     })
 })
+
+describe('document set held for an update echo, then deleted remotely', () => {
+    it('writes the set with autosave after the missing snapshot', async () => {
+        useAutosave()
+        const { sub, snapshot, update } = setup('document')
+
+        snapshot({ f: 'A', remote: 0 })
+        update('B')
+        await vi.advanceTimersByTimeAsync(1000)
+        // A matches the last snapshot, so sync() holds it for B's echo.
+        ;(sub.getHandle() as DocumentHandle<Data>).set({ f: 'A', remote: 0 })
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(h.commitCount()).toBe(1)
+
+        h.fireDocConfirmed(null)
+        h.rejectNextCommit('not-found')
+        await vi.advanceTimersByTimeAsync(1000)
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.kind).toBe('set')
+        expect(commit.data).toEqual({ f: 'A', remote: 0 })
+        expect(h.commitCount()).toBe(2)
+    })
+})

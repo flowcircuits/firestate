@@ -97,6 +97,12 @@ interface DocumentInternalState<T extends FirestoreObject> {
      */
     inflightWrite: { changesData: boolean } | undefined
     /**
+     * Whether sync() held the current `localState` for the in-flight write's
+     * echo instead of sending it. Only such an edit still needs a write when a
+     * missing-document snapshot ends that write.
+     */
+    editHeldForEcho: boolean
+    /**
      * The payload of the last write the server durably accepted (set the
      * moment the write promise resolves, consumed by the next snapshot's
      * rebase). Lets the rebase recognize a committed FieldValue sentinel and
@@ -201,6 +207,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         waitingForUpdate: false,
         inflightLocalState: undefined,
         inflightWrite: undefined,
+        editHeldForEcho: false,
         committedWrite: undefined,
         isSetOperation: false,
         displayOverrides: new Map(),
@@ -488,6 +495,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         if (state.localState === undefined) {
             return
         }
+        state.editHeldForEcho = false
 
         // Pending delete — issue deleteDoc and let the listener confirm via
         // handleMissingDocument. Undo was already pushed at mutation time.
@@ -526,6 +534,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 state.inflightLocalState !== undefined &&
                 state.inflightWrite?.changesData
             ) {
+                state.editHeldForEcho = true
                 return
             }
             state.localState = undefined
@@ -734,15 +743,15 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
 
         if (state.waitingForUpdate) {
-            // sync() holds an undo of an in-flight delete for that delete's
-            // echo, which this is: flush the restore. An edit that sync()
-            // already sent is in flight itself and is not scheduled again.
-            const restoreHeld =
-                state.inflightLocalState === null &&
-                state.localState !== undefined
             state.waitingForUpdate = false
             state.inflightLocalState = undefined
-            if (restoreHeld) scheduleAutosave()
+            // An edit that sync() held for this write's echo (an undo of this
+            // delete, for example) was never sent: flush it. An edit that
+            // sync() already sent is in flight itself and is not sent again.
+            if (state.editHeldForEcho && state.localState !== undefined) {
+                scheduleAutosave()
+            }
+            state.editHeldForEcho = false
         }
         if (minLoadTimeElapsed) {
             state.isLoading = false
