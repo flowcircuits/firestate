@@ -113,18 +113,25 @@ export interface CollectionOptions<TData extends FirestoreObject> {
 }
 
 /**
+ * One batch sync() sent, kept until a snapshot consumes it or it fails. See
+ * InflightWrite in document.ts: `changesData` says whether the batch
+ * certainly changes the query result, and `heldEdit` is the localState object
+ * sync() held for its echo.
+ */
+interface InflightBatch<T extends FirestoreObject> {
+    payload: Record<string, T>
+    changesData: boolean
+    heldEdit?: Record<string, T>
+}
+
+/**
  * Internal state for a collection subscription
  */
 interface CollectionInternalState<T extends FirestoreObject> {
     syncState: Record<string, T> | undefined
     localState: Record<string, T> | undefined
-    /** Submitted local state, consumed by the next snapshot's rebase. */
-    inflightLocalState: Record<string, T> | undefined
-    /**
-     * Whether the in-flight batch certainly changes the query result, judged
-     * by sync() from the batch's own diff (see document.ts).
-     */
-    inflightChangesData: boolean
+    /** The batch sync() sent last, consumed by the next snapshot's rebase. */
+    inflight: InflightBatch<T> | undefined
     isLoading: boolean
     isActive: boolean
     error: Error | undefined
@@ -213,8 +220,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const state: CollectionInternalState<TData> = {
         syncState: undefined,
         localState: undefined,
-        inflightLocalState: undefined,
-        inflightChangesData: false,
+        inflight: undefined,
         isLoading: !lazy,
         isActive: !lazy,
         error: undefined,
@@ -550,10 +556,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // A batch in flight that certainly changes the query result moves
             // the server off syncState, so the edit stays pending (see
             // document.ts).
-            if (
-                state.inflightLocalState !== undefined &&
-                state.inflightChangesData
-            ) {
+            const write = state.inflight
+            if (write?.changesData) {
+                write.heldEdit = state.localState
                 return
             }
             state.localState = undefined
@@ -570,20 +575,23 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // can recognize committed FieldValue sentinels and drop them. Captured
         // before the await because localState may be re-edited mid-flight.
         const committing = deepClone(state.localState)
-        state.inflightLocalState = committing
-        // A created document reaches a filtered, ordered or limited query only
-        // if it matches, so only a query of the whole collection is sure to
-        // echo it.
-        state.inflightChangesData = diffCertainlyChangesData(
-            isWholeCollection
-                ? diff
-                : Object.fromEntries(
-                      Object.entries(diff).filter(([id]) =>
-                          Object.hasOwn(syncState, id)
-                      )
-                  ),
-            syncState
-        )
+        const write: InflightBatch<TData> = {
+            payload: committing,
+            // A created document reaches a filtered, ordered or limited query
+            // only if it matches, so only a query of the whole collection is
+            // sure to echo it.
+            changesData: diffCertainlyChangesData(
+                isWholeCollection
+                    ? diff
+                    : Object.fromEntries(
+                          Object.entries(diff).filter(([id]) =>
+                              Object.hasOwn(syncState, id)
+                          )
+                      ),
+                syncState
+            ),
+        }
+        state.inflight = write
 
         try {
             const batch = writeBatch(firestore)
@@ -633,14 +641,12 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             state.committedWrite = committing
         } catch (error) {
             console.error('Collection sync failed:', error)
-            // A failed batch that still owns the in-flight marker releases it,
-            // and an edit that matches syncState (see releaseFailedWrite in
-            // document.ts). Unlike a document's set, no collection edit
-            // outlives the next snapshot when it matches syncState, so
-            // dropping it now gives the same result.
-            if (state.inflightLocalState === committing) {
-                state.inflightLocalState = undefined
-                if (isDeepEqual(state.localState, state.syncState)) {
+            // A failed batch that is still in flight releases itself and the
+            // edit sync() held for its echo (see releaseFailedWrite in
+            // document.ts).
+            if (state.inflight === write) {
+                state.inflight = undefined
+                if (state.localState === write.heldEdit) {
                     state.localState = undefined
                 }
             }
@@ -680,8 +686,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // A successful snapshot supersedes any previous read or write error.
         state.error = undefined
 
-        const inflight = state.inflightLocalState
-        state.inflightLocalState = undefined
+        const inflight = state.inflight?.payload
+        state.inflight = undefined
         // Capture and consume the last committed batch before the rebase: a
         // FieldValue sentinel present in this payload has landed on the server,
         // so the rebase must drop it rather than re-derive it (see below).

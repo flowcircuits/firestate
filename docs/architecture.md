@@ -317,31 +317,39 @@ echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
 
 `sync()` drops a `localState` equal to `syncState` without a write unless the
-write in flight certainly changes data: it sends a plain value or a
-`deleteField()` of a field that exists, or it is a document delete. This is how
-an undo inside the autosave window costs no write. While such a write is in
-flight, the server is moving off `syncState`, so an edit back to it stays
-pending with no write. The echo's rebase then measures it against the submitted
-payload, and the next sync writes it. If the write fails instead, an edit held
-for it that still matches `syncState` is dropped. A document keeps any other
-edit, such as an unsent undo of a delete, because an earlier write may have
-succeeded before a snapshot showed it. A failure of an older write leaves a
-newer write's edit held. For a document, an undo of an in-flight delete also
-stays pending; the missing-document snapshot keeps that restore and schedules
-the autosave that recreates the document.
+write in flight certainly changes data. This is how an undo inside the autosave
+window costs no write. While such a write is in flight, the server is moving off
+`syncState`, so `sync()` holds an edit back to it, with no write. The echo's
+rebase then measures the held edit against the submitted payload, and the next
+sync writes it. For a document, an undo of an in-flight delete is held the same
+way; the missing-document snapshot keeps that restore and schedules the autosave
+that recreates the document.
 
-A write that leaves the stored data, or the query result, unchanged gets no
-listener event. A write also stays in flight until the next snapshot, even
-after it resolves: Firestore delivers the local echo on a timer, so the
-acknowledgement can arrive first. An edit held for an echo that never comes
-would be reapplied by a later snapshot over a remote value. So these do not
-count as certain changes: a FieldValue transform (for example `arrayUnion` of a
-present element), a value that holds `undefined`, an array hole, `NaN`, a
-`Date` (stored as a `Timestamp`), or a `Timestamp` finer than a microsecond
-(each can leave the stored value as it is), and, for a collection query with
-constraints, a created document (it may never enter the query). `sync()`
-judges this once, from the write's own diff, when it sends the write: the
-clone it keeps for the rebase turns some values, such as a `Date`, into maps.
+Each write `sync()` sends gets one in-flight record until a snapshot consumes it
+or it fails: its payload, whether it certainly changes data, and the exact
+`localState` object `sync()` held for its echo. Every decision about a held edit
+refers to that record and that object by identity. A failure releases only its
+own record, so a newer write keeps its record and its held edit. It drops the
+held edit only if that edit is still the current `localState`, which then
+matches the server. A later edit, such as an undo after a redo, is a new object,
+so it stays: an earlier write may have succeeded before a snapshot showed it.
+The missing-document snapshot schedules autosave only for the held edit, never
+for an edit that was already sent.
+
+A write certainly changes data when it sends a plain value or a `deleteField()`
+of a field that exists, or when it is a document delete. A write that leaves the
+stored data, or the query result, unchanged gets no listener event, and a write
+stays in flight until the next snapshot even after it resolves: Firestore
+delivers the local echo on a timer, so the acknowledgement can arrive first. An
+edit held for an echo that never comes would be reapplied by a later snapshot
+over a remote value. So these do not count as certain changes: a FieldValue
+transform (for example `arrayUnion` of a present element), a value that holds
+`undefined`, an array hole, `NaN`, a `Date` (stored as a `Timestamp`), or a
+`Timestamp` finer than a microsecond (each can leave the stored value as it is),
+and, for a collection query with constraints, a created document (it may never
+enter the query). `sync()` judges this once, from the write's own diff, when it
+sends the write: the clone it keeps for the rebase turns some values, such as a
+`Date`, into maps.
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the

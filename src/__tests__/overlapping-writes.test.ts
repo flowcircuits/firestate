@@ -4,15 +4,15 @@
  * sync() after the undo), the writes resolve or reject in submission order
  * (Firestore completes writes in order), and the first snapshot that shows
  * the writes arrives before the undo, after it, between the results, or after
- * both. A small server model applies the writes that succeed. As in
+ * both. After that sync, a redo and an undo can make a fresh edit that no
+ * sync() has seen. A small server model applies the writes that succeed. As in
  * Firestore, each change of the local view (the server with the still-pending
  * writes applied) raises one snapshot, in order; until the case's timing they
  * wait in a queue, as late echoes do. At the end the test syncs and confirms
  * until nothing is left to send. Every case must then be synced and show what
  * the server holds, and the server must hold the user's last edit, or, where
  * a known limitation below applies, exactly what the two writes' results
- * produce. Firestore completes writes in submission order, so the results
- * come in that order.
+ * produce.
  */
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest'
 
@@ -49,6 +49,8 @@ interface Case {
     pair: Pair
     undos: number
     syncAfterUndo: boolean
+    // A redo and an undo after that sync: a fresh edit no sync() has seen.
+    freshEdit: boolean
     outcomes: [Outcome, Outcome]
     timing: Timing
 }
@@ -68,11 +70,15 @@ const timings: Timing[] = [
 ]
 
 const cases: Case[] = pairs.flatMap(([kind, pair]) => {
-    const undoModes: [number, boolean][] = [[0, false]]
+    const undoModes: [number, boolean, boolean][] = [[0, false, false]]
     for (let undos = 1; undos <= (pair === 'delete,delete' ? 1 : 2); undos++) {
-        undoModes.push([undos, false], [undos, true])
+        undoModes.push(
+            [undos, false, false],
+            [undos, true, false],
+            [undos, true, true]
+        )
     }
-    return undoModes.flatMap(([undos, syncAfterUndo]) =>
+    return undoModes.flatMap(([undos, syncAfterUndo, freshEdit]) =>
         outcomes.flatMap((first) =>
             outcomes.flatMap((second) =>
                 timings.map(
@@ -81,6 +87,7 @@ const cases: Case[] = pairs.flatMap(([kind, pair]) => {
                         pair,
                         undos,
                         syncAfterUndo,
+                        freshEdit,
                         outcomes: [first, second],
                         timing,
                     })
@@ -91,7 +98,7 @@ const cases: Case[] = pairs.flatMap(([kind, pair]) => {
 })
 
 const name = (c: Case): string =>
-    `${c.kind} ${c.pair}, ${c.undos} undo(s)${c.syncAfterUndo ? ' + sync' : ''}, ${c.outcomes.join('/')}, first snapshot ${c.timing}`
+    `${c.kind} ${c.pair}, ${c.undos} undo(s)${c.syncAfterUndo ? ' + sync' : ''}${c.freshEdit ? ' + redo/undo' : ''}, ${c.outcomes.join('/')}, first snapshot ${c.timing}`
 
 // Cases where the user's last edit is lost, as on master. In these the
 // server must end with exactly what the two writes' results produce.
@@ -127,6 +134,7 @@ const knownLimitation = (c: Case): string | undefined => {
     if (
         c.pair === 'delete,delete' &&
         c.syncAfterUndo &&
+        !c.freshEdit &&
         results === 'resolve/reject' &&
         c.timing === 'after'
     ) {
@@ -338,6 +346,10 @@ const run = async (c: Case) => {
         edits.pop()
     }
     if (c.syncAfterUndo) await sync()
+    if (c.freshEdit) {
+        await store.undoManager.redo()
+        await store.undoManager.undo()
+    }
     if (c.timing === 'before the results') drain()
     await finish(c.outcomes[0])
     if (c.timing === 'between') drain()

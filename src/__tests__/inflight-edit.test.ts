@@ -774,6 +774,43 @@ describe('document undo of a second delete while the first delete succeeds', () 
     })
 })
 
+describe('document fresh undo after sync() held an earlier one', () => {
+    it('keeps the fresh restore when the second delete fails', async () => {
+        const { sub, snapshot, data } = setup('document')
+
+        snapshot({ f: 'A', remote: 0 })
+        ;(sub.getHandle() as DocumentHandle<Data>).delete()
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        const second = sub.sync()
+        await h.flushMicrotasks()
+        await store.undoManager.undo()
+        // sync() holds this restore for the second delete's echo.
+        await sub.sync()
+        // A redo and a new undo replace it with a fresh restore that no
+        // sync() has seen.
+        await store.undoManager.redo()
+        await store.undoManager.undo()
+        expect(h.commitCount()).toBe(2)
+
+        h.resolveNextCommit()
+        await first
+        h.rejectNextCommit('permission-denied')
+        await second
+        h.fireDocConfirmed(null)
+        expect(data()).toEqual({ f: 'A', remote: 0 })
+
+        const third = sub.sync()
+        await h.flushMicrotasks()
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.kind).toBe('set')
+        expect(commit.data).toEqual({ f: 'A', remote: 0 })
+        h.resolveNextCommit()
+        await third
+    })
+})
+
 describe('document set rejected after a missing snapshot', () => {
     it('is not sent again by autosave', async () => {
         useAutosave()
