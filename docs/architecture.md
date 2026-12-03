@@ -316,12 +316,11 @@ returns a field to its previous snapshot value (`A → write B → edit A`). The
 echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
 
-`sync()` drops a `localState` equal to `syncState` without a write, and
-releases the in-flight marker, unless the write in flight certainly changes
-data: it sends a plain value or `deleteField()`, or it is a document delete.
-This is how an undo inside the autosave window costs no write. While such a
-write is in flight, the server is moving off `syncState`, so an edit back to it
-stays pending with no write. The echo's rebase then measures it against the
+`sync()` drops a `localState` equal to `syncState` without a write unless the
+write in flight certainly changes data: it sends a plain value or
+`deleteField()`, or it is a document delete. This is how an undo inside the
+autosave window costs no write. While such a write is in flight, the server is
+moving off `syncState`, so an edit back to it stays pending with no write. The echo's rebase then measures it against the
 submitted payload, and the next sync writes it. For a document, an undo of an
 in-flight delete also stays pending; the missing-document snapshot keeps that
 restore and schedules the autosave that recreates the document.
@@ -332,10 +331,10 @@ after it resolves: Firestore delivers the local echo on a timer, so the
 acknowledgement can arrive first. An edit held for an echo that never comes
 would be reapplied by a later snapshot over a remote value. So these do not
 count as certain changes: a FieldValue transform (for example `arrayUnion` of a
-present element), a value that holds `undefined`, `NaN`, or a `Timestamp`
-finer than a microsecond (each can leave the stored value as it is), and, for a
-collection query with constraints, a created document (it may never enter the
-query).
+present element), a value that holds `undefined`, an array hole, `NaN`, or a
+`Timestamp` finer than a microsecond (each can leave the stored value as it
+is), and, for a collection query with constraints, a created document (it may
+never enter the query).
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the

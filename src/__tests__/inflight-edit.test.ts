@@ -264,12 +264,18 @@ describe.each(['document', 'collection'] as const)(
             expect(h.commitCount()).toBe(2)
         })
 
+        // A document releases its in-flight marker when sync() drops the
+        // edit, so a later edit there is measured against the snapshot only.
+        // A collection keeps the marker, so it is checked without one.
         it.each(
             ['acknowledged', 'still in flight', 'rejected later'].flatMap(
-                (outcome) => [
-                    [outcome, false],
-                    [outcome, true],
-                ]
+                (outcome) =>
+                    kind === 'document'
+                        ? [
+                              [outcome, false],
+                              [outcome, true],
+                          ]
+                        : [[outcome, false]]
             )
         )(
             'drops an edit back to the snapshot after a no-op transform (%s, later edit: %s)',
@@ -509,3 +515,36 @@ describe.each([
         })
     }
 )
+
+describe('collection undo of a transform synced before its echo', () => {
+    it('restores the value when the echo comes after a later edit', async () => {
+        const { sub, snapshot, edit, update, data } = setup('collection')
+
+        snapshot({ f: 'A', remote: 0 })
+        edit({ remote: increment(1) })
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        await store.undoManager.undo()
+        await sub.sync()
+        update('C')
+
+        // The echo of the increment: the undo still applies.
+        snapshot({ f: 'A', remote: 1 }, true)
+        expect(data()).toMatchObject({ f: 'C', remote: 0 })
+        h.resolveNextCommit()
+        await first
+
+        const second = sub.sync()
+        await h.flushMicrotasks()
+        const [commit] = h.pendingCommits()
+        assert(commit)
+        expect(commit.ops?.[0]?.fieldArgs).toEqual([
+            new FieldPath('f'),
+            'C',
+            new FieldPath('remote'),
+            0,
+        ])
+        h.resolveNextCommit()
+        await second
+    })
+})

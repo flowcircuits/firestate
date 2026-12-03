@@ -559,7 +559,6 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 if (diffCertainlyChangesData(echoed)) return
             }
             state.localState = undefined
-            state.inflightLocalState = undefined
             notify()
             return
         }

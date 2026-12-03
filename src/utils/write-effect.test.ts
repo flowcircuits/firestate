@@ -6,6 +6,7 @@ import {
     increment,
     serverTimestamp,
     Timestamp,
+    vector,
 } from 'firebase/firestore'
 import { diffCertainlyChangesData } from './write-effect'
 
@@ -15,6 +16,7 @@ describe('diffCertainlyChangesData', () => {
         ['a nested plain value', { m: { k: 1 } }],
         ['an array', { tags: ['A', 'B'] }],
         ['a Firestore value type', { at: Timestamp.fromMillis(0) }],
+        ['a vector', { v: vector([1, 2]) }],
         ['a timestamp in whole microseconds', { at: new Timestamp(0, 1000) }],
         [
             'an array of timestamps in whole microseconds',
@@ -44,6 +46,8 @@ describe('diffCertainlyChangesData', () => {
         ['an array that holds NaN', { samples: [1, NaN] }],
         ['undefined', { f: undefined }],
         ['an array that holds undefined', { list: [{ v: undefined }] }],
+        ['an array with a hole', { list: Array(1) }],
+        ['a vector that holds NaN', { v: vector([1, NaN]) }],
         ['nested transforms', { X: { tags: arrayUnion('A') } }],
         ['an empty diff', {}],
     ])('does not count %s alone', (_, diff) => {
