@@ -135,17 +135,23 @@ const knownLimitation = (c: Case): string | undefined => {
     return undefined
 }
 
-const fieldValue = (args: unknown[] | undefined): string | undefined => {
-    for (let i = 0; i < (args?.length ?? 0); i += 2) {
-        if ((args?.[i] as FieldPath).isEqual(new FieldPath('f'))) {
-            return args?.[i + 1] as string
-        }
+// The fields an update sets. The model knows only f and remote, so any other
+// field fails the test instead of being ignored.
+const updatedFields = (args: unknown[] = []): Partial<Data> => {
+    const fields: Partial<Data> = {}
+    for (let i = 0; i < args.length; i += 2) {
+        const path = args[i] as FieldPath
+        if (path.isEqual(new FieldPath('f'))) fields.f = args[i + 1] as string
+        else if (path.isEqual(new FieldPath('remote'))) {
+            fields.remote = args[i + 1] as number
+        } else throw new Error('The model cannot apply this update field')
     }
-    return undefined
+    return fields
 }
 
 // The stored value after a commit, or 'fail' when Firestore rejects it (an
-// update of a missing document).
+// update of a missing document). A set keeps its whole payload, without the
+// id a collection adds.
 const apply = (stored: Stored, commit: CommitRecord): Stored | 'fail' => {
     const ops = commit.ops ?? [
         { type: commit.kind, data: commit.data, fieldArgs: commit.fieldArgs },
@@ -155,12 +161,12 @@ const apply = (stored: Stored, commit: CommitRecord): Stored | 'fail' => {
         if (op.type === 'delete') {
             next = null
         } else if (op.type === 'set') {
-            const data = op.data as Data
-            next = { f: data.f, remote: data.remote }
+            const { id: _id, ...fields } = op.data as Record<string, unknown>
+            next = fields as unknown as Data
         } else if (next === null) {
             return 'fail'
         } else {
-            next = { ...next, f: fieldValue(op.fieldArgs) ?? next.f }
+            next = { ...next, ...updatedFields(op.fieldArgs) }
         }
     }
     return next
@@ -267,7 +273,11 @@ const run = async (c: Case) => {
         const key = JSON.stringify(shown)
         if (key === lastKey) return
         lastKey = key
-        queue.push({ shown, hasPendingWrites: h.pendingCommits().length > 0 })
+        // A deleted document has no pending writes of its own in the view.
+        queue.push({
+            shown,
+            hasPendingWrites: shown !== null && h.pendingCommits().length > 0,
+        })
         if (live) drain()
     }
     const finish = async (outcome: Outcome) => {
