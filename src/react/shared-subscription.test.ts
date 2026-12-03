@@ -235,6 +235,12 @@ describe('shared document subscriptions', () => {
         // shared state reports unsynced.
         expect(handles.reader!.data).toEqual({ name: 'y', age: 1 })
         expect(store.isSynced).toBe(false)
+
+        // replaceAt goes through the same shared state.
+        act(() => {
+            handles.writer!.replaceAt(['age'], 2)
+        })
+        expect(handles.reader!.data).toEqual({ name: 'y', age: 2 })
     })
 
     it('neuters writers on a read-only handle without forking state', () => {
@@ -242,10 +248,11 @@ describe('shared document subscriptions', () => {
         mountProbe({ tag: 'reader', readOnly: true })
         fire({ name: 'x', age: 1 })
 
-        // update/set/delete on the read-only handle are no-ops: the shared
-        // state is untouched and stays synced.
+        // update/replaceAt/set/delete on the read-only handle are no-ops: the
+        // shared state is untouched and stays synced.
         act(() => {
             handles.reader!.update({ name: 'z' })
+            handles.reader!.replaceAt(['name'], 'z')
             handles.reader!.set({ name: 'z', age: 9 })
             handles.reader!.delete()
         })

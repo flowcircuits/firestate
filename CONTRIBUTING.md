@@ -17,6 +17,7 @@ This package targets Node 18+ for consumers. CI runs on Node 22.
 pnpm typecheck
 pnpm test
 pnpm build
+pnpm check:firebase-10 # packs, then type-checks a consumer against firebase@10.0.0
 ```
 
 Useful variants:

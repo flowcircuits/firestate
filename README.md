@@ -347,6 +347,78 @@ project.set({ name: 'New Project', createdAt: Date.now() })
 
 This distinction is important for collaborative applications where multiple users may be editing simultaneously.
 
+#### Replacing a nested field: `replaceAt(path, value)`
+
+`update()` merges a nested object into the stored one, so keys the diff leaves
+out survive. That is wrong when a field must take a new whole value, such as a
+discriminated union switching variants. `replaceAt` replaces the field at an
+explicit path and leaves the rest of the document alone:
+
+```tsx
+// stored: { name: 'Office', load: { method: 'DENSITY', density: 2 } }
+project.replaceAt(['load'], { method: 'POWER', power: 300 })
+// local:  { name: 'Office', load: { method: 'POWER', power: 300 } }
+
+// update() still merges: this would leave `density: 2` in `load`.
+project.update({ load: { method: 'POWER', power: 300 } })
+
+// Deeper fields take one segment per key.
+project.replaceAt(['requirements', 'COOLING', 'infiltration'], {
+    method: 'FLOW_RATE',
+    flowRate: 50,
+})
+
+// On a collection handle the path starts with the document id.
+spaces.replaceAt([spaceId, 'load'], { method: 'POWER', power: 300 })
+```
+
+`path` is a tuple of literal keys, so a key that contains a `.` is one segment.
+TypeScript checks the path against the document type and the value against the
+field's type: the value must be a complete value of that type (a union-typed
+value is fine). A path stops at an array or a Firestore value type. `Date`s and
+`DocumentReference`s in the value are kept as they are.
+
+TypeScript rejects another variant's keys only in an object literal written at
+the call. A value passed through a variable, or spread from another object, can
+still carry the old variant's keys, and `replaceAt` writes them:
+
+```tsx
+const stale = { ...space.load, method: 'POWER', power: 300 } // keeps `density`
+spaces.replaceAt([spaceId, 'load'], stale) // no type error; `density` is written
+```
+
+Build the new variant from its own fields instead of spreading the old one.
+
+`undefined` or a bare `FieldValue` such as `deleteField()` or
+`serverTimestamp()` is not a complete value, also for a field typed `unknown`:
+the types reject it and the call throws. Use `update()` to delete a field or
+write a sentinel. Sentinels inside a map are fine. A malformed path (empty,
+sparse, or with an empty segment) throws too.
+
+`replaceAt` takes the same undo options as `update()` and is ignored, like
+`update()`, when the document has no data yet. A collection's `replaceAt` is
+ignored for a document id the collection does not hold, including an inherited
+name such as `toString`: it never creates a document, so use `add()`.
+
+**Local replacement, leaf-level sync.** The replacement only shapes local state.
+The write is still the difference between the server state and local state, so
+the example above writes `load.method`, `load.power`, and
+`load.density: deleteField()`, and nothing else. It goes through the same
+autosave, batching, undo/redo, and snapshot rebase as `update()`. With
+concurrent edits:
+
+- A remote edit to any other field survives, including a key a collaborator adds
+  inside the replaced map (it is not one of the keys the replacement removed).
+- A remote edit to a key the replacement removed loses: the local switch removed
+  it explicitly, so the next write deletes it.
+
+**Empty maps are the exception.** When the field is missing or not a map (for
+example `null`), `replaceAt(['obj'], {})` writes `obj = {}`, the whole field. A
+child that a collaborator wrote under it (`obj.child`) and that this client has
+not seen yet is overwritten. The same goes for an empty map nested in the value
+at a path that is not a map yet (`{ empty: {} }` writes `obj.empty = {}`).
+Replacing an existing map, even with `{}`, still writes leaf diffs.
+
 ### Undo/Redo
 
 Undo tracking is opt-in per resource. Enable it on the hook, then each update
@@ -687,6 +759,7 @@ Subscribe to a document.
 const {
     data, // Current document data (T | undefined)
     update, // Update with partial diff
+    replaceAt, // Replace one nested field with a whole value
     set, // Replace entire document
     delete: del, // Delete the document
     isLoaded, // Whether the initial snapshot has arrived (ready to render)
@@ -716,6 +789,7 @@ Subscribe to a collection.
 const {
     data, // Record<string, T> of documents
     update, // Update one or more documents
+    replaceAt, // Replace one field of a document ([docId, ...field])
     add, // Add a new document (explicit or auto-generated id)
     remove, // Remove a document
     isLoaded, // Active AND past the initial load (isActive && !isLoading)
@@ -756,7 +830,7 @@ const id = add({ name: 'New Space', area: 500, floor: 1 })
 remove('oldSpaceId')
 ```
 
-Handle methods (`update`, `set`, `delete`, `add`, `remove`, `load`, `sync`) keep
+Handle methods (`update`, `replaceAt`, `set`, `delete`, `add`, `remove`, `load`, `sync`) keep
 their identity while the hook's resource (definition, path, and query) stays the
 same, so they are safe in `useCallback` and `useEffect` dependency lists. Every
 call reaches the resource's live subscription, whatever order the hooks on that
@@ -1012,6 +1086,10 @@ const flat = flattenDiff(nested)
 // Unflatten back to nested structure
 const restored = unflattenDiff(flat)
 // { building: { floors: 5, height: 100 } }
+
+// An empty object is a value, as in Firestore's update(): it writes an empty map
+flattenDiff({ building: {} })
+// { building: {} }
 ```
 
 ### Path-Based Utilities
@@ -1232,6 +1310,7 @@ vi.mock('@hvakr/firestate', () => ({
     useDocument: vi.fn(() => ({
         data: { id: '123', name: 'Test Project' },
         update: vi.fn(),
+        replaceAt: vi.fn(),
         set: vi.fn(),
         delete: vi.fn(),
         isLoaded: true,

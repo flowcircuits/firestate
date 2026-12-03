@@ -160,6 +160,42 @@ if (project.data) {
 Document `update` is ignored when there is no current data. This prevents
 partial diffs from creating broken documents.
 
+### Replace a nested field
+
+`update()` merges nested objects, so keys the diff leaves out survive. To give
+a field a new whole value, for example to switch a discriminated union to
+another variant, use `replaceAt` with the field's path:
+
+```ts
+// stored: { load: { method: 'DENSITY', density: 2 } }
+project.replaceAt(['load'], { method: 'POWER', power: 300 })
+
+// In a collection, the path starts with the document id.
+spaces.replaceAt([spaceId, 'requirements', 'COOLING', 'infiltration'], {
+    method: 'FLOW_RATE',
+    flowRate: 50,
+})
+```
+
+Point the path at the field you mean to replace: everything below it is
+replaced, and everything beside it is left alone. The value must be a complete
+value of the field's type, not `undefined` or a bare sentinel such as
+`deleteField()`.
+
+Write the new variant out in full. TypeScript rejects another variant's keys
+only in an object literal at the call, so spreading the old value
+(`{ ...load, method: 'POWER', power: 300 }`) or passing a variable can carry
+`density` through without a type error, and it gets written.
+
+The replacement is local. The write sets the new keys and deletes the removed
+ones one by one (`load.method`, `load.power`, `load.density: deleteField()`), so
+a collaborator's edit to another field, or a key they add inside `load`,
+survives. An edit they make to `load.density` loses to the local deletion.
+
+An empty map over a field that is missing or not a map is the exception: it
+is written whole (`obj = {}`), so a child a collaborator wrote under that field
+and this client has not seen yet is overwritten.
+
 ## Lazy Collections
 
 Lazy collections do not attach a Firestore listener until `load()` is called.

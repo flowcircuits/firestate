@@ -1,8 +1,12 @@
 import type {
+    Bytes,
     CollectionReference,
     DocumentReference,
+    FieldValue,
     Firestore,
+    GeoPoint,
     QueryConstraint,
+    Timestamp,
     WithFieldValue,
 } from 'firebase/firestore'
 import type { ZodType } from 'zod'
@@ -13,6 +17,135 @@ import type { ZodType } from 'zod'
 export type DeepPartial<T> = T extends object
     ? { [P in keyof T]?: DeepPartial<T[P]> }
     : T
+
+/**
+ * A Firestore value type or `FieldValue` sentinel: `Timestamp`, `GeoPoint`,
+ * `Bytes`, `VectorValue`, and every sentinel have an `isEqual` method. Matched
+ * by shape so the declarations import nothing that Firebase 10.0.0 lacks
+ * (`VectorValue` came later). A modular `DocumentReference` has no `isEqual`.
+ */
+type FirestoreValueLike = { isEqual(other: never): boolean }
+
+/** A `VectorValue`, matched by shape; see {@link FirestoreValueLike}. */
+type VectorValueLike = { toArray(): number[]; isEqual(other: never): boolean }
+
+/** Values a field path never steps into: they are written whole. */
+type PathLeaf =
+    | string
+    | number
+    | boolean
+    | bigint
+    | symbol
+    | null
+    | undefined
+    | Date
+    | DocumentReference
+    | FirestoreValueLike
+    | readonly unknown[]
+
+/** The map variants of `T` that a field path can step into. */
+type PathMap<T> = Exclude<T, PathLeaf>
+
+/** The keys a field path can take into `T`: those all its maps share. */
+type PathKey<T> = [PathMap<T>] extends [never]
+    ? never
+    : keyof PathMap<T> & string
+
+/** The type a field path reaches when it takes key `K` into `T`. */
+type PathChild<T, K> = K extends keyof PathMap<T> ? PathMap<T>[K] : never
+
+/** Longer paths are not enumerated, which bounds recursive types. */
+type MaxPathDepth = 10
+
+/** {@link DocumentFieldPath}, with the segments taken so far counted in `D`. */
+type FieldPathFrom<T, D extends unknown[]> = D['length'] extends MaxPathDepth
+    ? never
+    : {
+          [K in PathKey<T>]-?:
+              | readonly [K]
+              | readonly [K, ...FieldPathFrom<PathChild<T, K>, [...D, K]>]
+      }[PathKey<T>]
+
+/**
+ * The path to a field of a document of type `T`, as literal key segments:
+ * `['load']`, or `['requirements', 'COOLING', 'infiltration']`. A path steps
+ * only through maps. Arrays, Firestore value types, and sentinels end it. In a
+ * union, a path can take only the keys every map variant has. Paths are
+ * enumerated up to 10 segments.
+ */
+export type DocumentFieldPath<T> = FieldPathFrom<T, []>
+
+/**
+ * The path to a field of a document in a collection of `T`: the document id,
+ * then a {@link DocumentFieldPath} within that document.
+ */
+export type CollectionFieldPath<T> = readonly [
+    docId: string,
+    ...field: DocumentFieldPath<T>,
+]
+
+/** The type of the value at path `P` in `T`. */
+export type ValueAtPath<T, P extends readonly string[]> = P extends readonly [
+    infer K,
+    ...infer Rest extends readonly string[],
+]
+    ? ValueAtPath<PathChild<T, K>, Rest>
+    : T
+
+/**
+ * A map, array, `Date`, or `DocumentReference`: any object without an
+ * `isEqual` method, which shuts out a bare `FieldValue`. The `any` index
+ * signature lets an object literal have any keys, and still accepts a value
+ * typed by an interface (an `unknown` one would not).
+ */
+type MapLike = object & {
+    readonly isEqual?: never
+    readonly [key: string]: any
+}
+
+/**
+ * Any complete Firestore value: what `replaceAt` takes for a field typed
+ * `unknown` or `any`. The Firestore value types that have an `isEqual` method
+ * are listed; a bare `FieldValue` is not one of them. Sentinels inside a map
+ * are allowed.
+ */
+type CompleteValue =
+    | string
+    | number
+    | boolean
+    | null
+    | Timestamp
+    | GeoPoint
+    | Bytes
+    | VectorValueLike
+    | MapLike
+
+/**
+ * `F` without a bare `FieldValue` member. A one-way check: `Timestamp`,
+ * `GeoPoint`, and `Bytes` match `FieldValue`'s shape (only `isEqual`), so
+ * `Exclude<F, FieldValue>` would drop them too, but `FieldValue` does not
+ * match theirs.
+ */
+type WithoutSentinel<F> = F extends FieldValue
+    ? FieldValue extends F
+        ? never
+        : F
+    : F
+
+/** The complete values `replaceAt` takes for a field of type `F`. */
+type ReplacementFor<F> = unknown extends F
+    ? CompleteValue
+    : WithFieldValue<WithoutSentinel<Exclude<F, undefined>>>
+
+/**
+ * The value `replaceAt` takes for path `P` in `T`: a complete value of the
+ * field's type. Not `undefined` and not a bare `FieldValue` sentinel, also for
+ * a field typed `unknown` or `any`. Nested fields may hold sentinels, as in
+ * `update()`.
+ */
+export type ReplaceAtValue<T, P extends readonly string[]> = ReplacementFor<
+    ValueAtPath<T, P>
+>
 
 /**
  * A generic object that can be stored in Firestore.
@@ -124,6 +257,40 @@ export interface DocumentHandle<T extends FirestoreObject> {
         diff: WithFieldValue<DeepPartial<T>>,
         options?: UpdateOptions
     ) => void
+    /**
+     * Replace the field at `path` with `value`, instead of merging into it
+     * as `update()` does. Keys the old value has and `value` lacks are
+     * removed, so a discriminated union can switch variants. Siblings of the
+     * field and the rest of the document are untouched.
+     *
+     * The replacement shapes local state only. The sync still writes the
+     * difference from the server state field by field, so each removed key
+     * is written as `deleteField()`, and a concurrent remote edit to any
+     * other field, including a new key inside the replaced map, survives.
+     * The exception is an empty map at a path that was missing or not a map:
+     * it is written whole, over any child a collaborator wrote there that
+     * this client has not seen.
+     *
+     * `value` must be a complete value of the field's type: not `undefined`
+     * and not a bare `FieldValue` (sentinels inside a map are fine). A
+     * variable or a spread can still carry another variant's keys past the
+     * type check; they are written. Throws for such a value or a malformed
+     * path. Like `update()`, it needs current data, and it records one undo
+     * entry.
+     *
+     * @example
+     * ```ts
+     * // stored: { name: 'Office', load: { method: 'DENSITY', density: 2 } }
+     * project.replaceAt(['load'], { method: 'POWER', power: 300 })
+     * // local: { name: 'Office', load: { method: 'POWER', power: 300 } }
+     * // write: load.method, load.power, load.density = deleteField()
+     * ```
+     */
+    replaceAt: <const P extends DocumentFieldPath<T>>(
+        path: P,
+        value: ReplaceAtValue<T, P>,
+        options?: UpdateOptions
+    ) => void
     /** Set the document data (creates or overwrites) */
     set: (data: T, options?: UpdateOptions) => void
     /** Delete the document */
@@ -161,6 +328,24 @@ export interface CollectionHandle<T extends FirestoreObject> {
     /** Update one or more documents with partial diffs */
     update: (
         diff: WithFieldValue<DeepPartial<Record<string, T>>>,
+        options?: UpdateOptions
+    ) => void
+    /**
+     * Replace a field of one document with `value`, instead of merging into
+     * it as `update()` does. `path` is the document id, then the field's path
+     * within the document. See {@link DocumentHandle.replaceAt}.
+     *
+     * Ignored when the document is not in the collection: create documents
+     * with `add()`.
+     *
+     * @example
+     * ```ts
+     * spaces.replaceAt([spaceId, 'load'], { method: 'POWER', power: 300 })
+     * ```
+     */
+    replaceAt: <const P extends CollectionFieldPath<T>>(
+        path: P,
+        value: ReplaceAtValue<Record<string, T>, P>,
         options?: UpdateOptions
     ) => void
     /**
@@ -213,9 +398,9 @@ type CollectionStatusKeys = DocumentStatusKeys | 'isActive'
  * that slice changes.
  *
  * A selected handle deliberately exposes **only** `data` (the slice) plus the
- * writer surface (`update`/`set`/`delete`/`sync`) and `ref` — never the status
- * fields (`isLoaded`/`error`). Status is not a freebie here: if a component
- * needs it, it must select it (`s => ({ slice: s.data?.x, loading:
+ * writer surface (`update`/`replaceAt`/`set`/`delete`/`sync`) and `ref` — never
+ * the status fields (`isLoaded`/`error`). Status is not a freebie here: if a
+ * component needs it, it must select it (`s => ({ slice: s.data?.x, loading:
  * s.isLoading })`), so what you re-render on is exactly what you select. The
  * writers stay typed against the full document `TData`, because a selector
  * changes what you *read*, never what you *write*.
@@ -238,8 +423,8 @@ export interface SelectedDocumentHandle<
  * A {@link CollectionHandle} reduced to a hook-level `selector`'s output. As
  * with {@link SelectedDocumentHandle}, the selector receives the full
  * observable state ({@link CollectionState}) and the handle exposes only the
- * slice plus the writer surface (`update`/`add`/`remove`/`load`/`sync`) and
- * `ref` — status fields (`isLoaded`/`isActive`/`error`) are dropped unless
+ * slice plus the writer surface
+ * (`update`/`replaceAt`/`add`/`remove`/`load`/`sync`) and `ref` — status fields (`isLoaded`/`isActive`/`error`) are dropped unless
  * folded into the slice. Writers stay typed against the full collection of
  * `TData`.
  */

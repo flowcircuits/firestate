@@ -203,15 +203,20 @@ export const computeDiff = <T extends FirestoreObject>(
             continue
         }
 
-        // Nested objects get recursive diff
+        // Nested objects get recursive diff. A map that replaces a value of
+        // another type (absent, null, a primitive, an array) is diffed against
+        // an empty map, and written whole as `{}` when it has no keys, so an
+        // empty map reaches the server.
         if (isPlainObject(toValue)) {
             if (!isDeepEqual(fromValue, toValue)) {
                 const nestedDiff = computeDiff(
-                    (fromValue as Record<string, unknown>) ?? {},
+                    isPlainObject(fromValue) ? fromValue : {},
                     toValue
                 )
                 if (Object.keys(nestedDiff).length > 0) {
                     diff[key] = nestedDiff
+                } else if (!isPlainObject(fromValue)) {
+                    diff[key] = {}
                 }
             }
             continue
@@ -361,24 +366,25 @@ export const applyDiffMutable = (
 /**
  * Create a deep clone of an object that's safe for Firestore operations.
  *
- * Firestore opaque values (FieldValue sentinels, Timestamp,
- * DocumentReference, GeoPoint, Bytes, VectorValue) are returned **by
- * reference**. They are immutable from the user's perspective; cloning
- * them by walking keys would either lose their prototype — turning a
- * `DocumentReference` into a plain object Firestore can't recognize —
- * or destroy a sentinel that needed to reach the server intact.
+ * Only plain objects and arrays are copied. Every other object is returned
+ * **by reference**: Firestore values (FieldValue sentinels, Timestamp,
+ * DocumentReference, GeoPoint, Bytes, VectorValue) and `Date`. Walking their
+ * keys would lose their prototype (a `Date` would become `{}`), destroy a
+ * sentinel that needs to reach the server intact, or follow a modular
+ * `DocumentReference`, which has no `isEqual`, into its Firestore instance,
+ * whose object graph has cycles.
  */
 export const deepClone = <T>(value: T): T => {
     if (value === null || typeof value !== 'object') {
         return value
     }
 
-    if (isFirestoreOpaque(value)) {
-        return value
-    }
-
     if (Array.isArray(value)) {
         return value.map(deepClone) as T
+    }
+
+    if (!isPlainObject(value)) {
+        return value
     }
 
     const result: Record<string, unknown> = {}
@@ -439,8 +445,9 @@ export const flattenDiff = (
             continue
         }
 
-        // Plain objects are recursively flattened
-        if (isPlainObject(value)) {
+        // Plain objects are recursively flattened. An empty one is a value:
+        // like Firestore's own update(), it writes an empty map.
+        if (isPlainObject(value) && Object.keys(value).length > 0) {
             const nested = flattenDiff(value, path)
             Object.assign(result, nested)
             continue
@@ -492,8 +499,9 @@ export const flattenDiffToFieldPaths = (
             continue
         }
 
-        // Plain objects are recursively flattened
-        if (isPlainObject(value)) {
+        // Plain objects are recursively flattened. An empty one is a value;
+        // see flattenDiff.
+        if (isPlainObject(value) && Object.keys(value).length > 0) {
             result.push(...flattenDiffToFieldPaths(value, segments))
             continue
         }
@@ -608,6 +616,52 @@ export const applyDiff = <T extends FirestoreObject>(
     }
 
     return (result ?? state) as T
+}
+
+/**
+ * Return `state` with the value at `path` replaced by `value`, instead of
+ * merged into as {@link applyDiff} does: keys the current value has and
+ * `value` lacks are gone. Only the maps along `path` are copied, and a missing
+ * or non-map one becomes a new map, as in `applyDiff`. Keys are read as own
+ * properties, so an inherited name such as `toString` counts as missing.
+ *
+ * The value is copied like a diff (`deleteField()` inside a map drops its
+ * key), so the caller's maps and arrays never become (frozen) state, and every
+ * subtree equal to the current one keeps its identity. Firestore values,
+ * `Date`, and `DocumentReference` are kept by reference. `replaceAt` checks
+ * that `value` is not `undefined` or a `FieldValue` sentinel before it calls
+ * this.
+ *
+ * This builds local state only. The sync writes `computeDiff(syncState,
+ * localState)`, so each removed key goes out as a `deleteField()` leaf.
+ */
+export const replaceAtPath = <T extends FirestoreObject>(
+    state: T,
+    path: readonly string[],
+    value: unknown
+): T => {
+    const [key, ...rest] = path
+    if (key === undefined) return state
+    const source = state as Record<string, unknown>
+    const present = Object.prototype.hasOwnProperty.call(source, key)
+    const current = present ? source[key] : undefined
+
+    const next =
+        rest.length > 0
+            ? replaceAtPath(
+                  (isPlainObject(current) ? current : {}) as FirestoreObject,
+                  rest,
+                  value
+              )
+            : replaceEqualDeep(
+                  current,
+                  isPlainObject(value)
+                      ? applyDiff({}, value as FirestoreObject)
+                      : deepClone(value)
+              )
+
+    if (present && Object.is(next, current)) return state
+    return { ...source, [key]: next } as T
 }
 
 /**

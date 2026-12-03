@@ -27,9 +27,11 @@ import {
     computeUndoDiff,
     dropCommittedSentinels,
     freezeDeepInDevelopment,
+    replaceAtPath,
     replaceEqualDeep,
     valuesEqualForNoOp,
 } from './diff'
+import type { FirestoreObject } from '../types'
 
 describe('diff utilities', () => {
     describe('isDeepEqual', () => {
@@ -631,6 +633,22 @@ describe('diff utilities', () => {
             expect(cloned.home).toBeInstanceOf(GeoPoint)
         })
 
+        it('deepClone returns a Date and other class instances by reference', () => {
+            const when = new Date(1)
+            // A modular DocumentReference has no isEqual, and its Firestore
+            // instance has cycles; walking it overflowed the stack.
+            class Ref {
+                self: Ref = this
+            }
+            const ref = new Ref()
+            const cloned = deepClone({ when, ref, list: [when, ref] })
+
+            expect(cloned.when).toBe(when)
+            expect(cloned.ref).toBe(ref)
+            expect(cloned.list[0]).toBe(when)
+            expect(cloned.list[1]).toBe(ref)
+        })
+
         it('does not produce a diff when both sides hold an equal GeoPoint', () => {
             const from = { home: new GeoPoint(40.7, -74.0) }
             const to = { home: new GeoPoint(40.7, -74.0) }
@@ -930,5 +948,198 @@ describe('diff utilities', () => {
                 expect(result.b).toBe(merged.b)
             })
         })
+    })
+})
+
+describe('replaceAtPath', () => {
+    const state = {
+        name: 'Office',
+        load: { method: 'DENSITY', density: 2 } as FirestoreObject,
+        requirements: {
+            COOLING: { infiltration: { method: 'ACH', ach: 0.5 } },
+            HEATING: { infiltration: { method: 'ACH', ach: 1 } },
+        },
+    }
+
+    it('replaces the value instead of merging into it', () => {
+        const result = replaceAtPath(state, ['load'], {
+            method: 'POWER',
+            power: 300,
+        })
+
+        expect(result).toEqual({
+            ...state,
+            load: { method: 'POWER', power: 300 },
+        })
+        expect(result.requirements).toBe(state.requirements)
+        expect(state.load).toEqual({ method: 'DENSITY', density: 2 })
+    })
+
+    it('copies only the maps along a nested path', () => {
+        const result = replaceAtPath(
+            state,
+            ['requirements', 'COOLING', 'infiltration'],
+            { method: 'FLOW_RATE', flowRate: 50 }
+        )
+
+        expect(result.requirements.COOLING.infiltration).toEqual({
+            method: 'FLOW_RATE',
+            flowRate: 50,
+        })
+        expect(result.requirements.HEATING).toBe(state.requirements.HEATING)
+        expect(result.load).toBe(state.load)
+    })
+
+    it('creates a missing or non-map map along the path', () => {
+        expect(
+            replaceAtPath<FirestoreObject>({ a: 1 }, ['a', 'b', 'c'], { d: 1 })
+        ).toEqual({ a: { b: { c: { d: 1 } } } })
+        expect(replaceAtPath<FirestoreObject>({}, ['x', 'y'], 2)).toEqual({
+            x: { y: 2 },
+        })
+    })
+
+    it('returns the same state for an equal value and keeps equal subtrees', () => {
+        expect(
+            replaceAtPath(state, ['load'], { method: 'DENSITY', density: 2 })
+        ).toBe(state)
+
+        const result = replaceAtPath(state, ['requirements'], {
+            COOLING: { infiltration: { method: 'ACH', ach: 0.5 } },
+            HEATING: { infiltration: { method: 'ACH', ach: 2 } },
+        })
+        expect(result.requirements.COOLING).toBe(state.requirements.COOLING)
+    })
+
+    it('copies the value, drops deleteField() keys in it, and keeps sentinels by reference', () => {
+        const sentinel = serverTimestamp()
+        const at = Timestamp.fromMillis(1)
+        const value = {
+            nested: { a: 1 },
+            list: [{ b: 2 }],
+            gone: deleteField(),
+            sentinel,
+            at,
+        }
+
+        const result = replaceAtPath<FirestoreObject>({}, ['obj'], value)
+
+        expect(result.obj).toEqual({
+            nested: { a: 1 },
+            list: [{ b: 2 }],
+            sentinel,
+            at,
+        })
+        expect(result.obj.nested).not.toBe(value.nested)
+        expect(result.obj.list).not.toBe(value.list)
+        expect(result.obj.sentinel).toBe(sentinel)
+        expect(result.obj.at).toBe(at)
+    })
+
+    it('treats an inherited name as a missing key', () => {
+        const valueOf = Object.prototype.valueOf
+        const result = replaceAtPath<FirestoreObject>({}, ['valueOf'], valueOf)
+
+        expect(Object.prototype.hasOwnProperty.call(result, 'valueOf')).toBe(
+            true
+        )
+        expect(
+            replaceAtPath<FirestoreObject>({}, ['toString', 'a'], 1)
+        ).toEqual({ toString: { a: 1 } })
+    })
+
+    it('keeps a Date and a DocumentReference-like object by reference', () => {
+        const when = new Date(1)
+        // Stands in for a modular DocumentReference: a class instance without
+        // isEqual whose graph has a cycle.
+        class Ref {
+            self: Ref = this
+        }
+        const ref = new Ref()
+
+        const result = replaceAtPath<FirestoreObject>({}, ['obj'], {
+            when,
+            ref,
+            list: [when, ref],
+        })
+
+        expect(result.obj.when).toBe(when)
+        expect(result.obj.ref).toBe(ref)
+        expect(result.obj.list[0]).toBe(when)
+        expect(result.obj.list[1]).toBe(ref)
+        expect(replaceAtPath<FirestoreObject>({}, ['when'], when).when).toBe(
+            when
+        )
+    })
+
+    it('leads computeDiff to a deleteField() for each removed key only', () => {
+        const next = replaceAtPath(state, ['load'], {
+            method: 'POWER',
+            power: 300,
+        })
+
+        expect(computeDiff(state, next)).toEqual({
+            load: { method: 'POWER', power: 300, density: deleteField() },
+        })
+    })
+})
+
+describe('empty maps', () => {
+    it('computeDiff writes an empty map that replaces another value', () => {
+        expect(computeDiff<FirestoreObject>({ obj: null }, { obj: {} })).toEqual({
+            obj: {},
+        })
+        expect(computeDiff<FirestoreObject>({}, { obj: {} })).toEqual({
+            obj: {},
+        })
+        expect(computeDiff<FirestoreObject>({ obj: [1] }, { obj: {} })).toEqual({
+            obj: {},
+        })
+        expect(
+            computeDiff<FirestoreObject>(
+                { obj: { old: 1 } },
+                { obj: { empty: {} } }
+            )
+        ).toEqual({ obj: { empty: {}, old: deleteField() } })
+    })
+
+    it('computeDiff diffs a map that replaces a non-map against an empty map', () => {
+        // Not against the old value's own keys (an array's indexes, a
+        // Timestamp's fields).
+        expect(
+            computeDiff<FirestoreObject>({ obj: [1, 2] }, { obj: { a: 1 } })
+        ).toEqual({ obj: { a: 1 } })
+        expect(
+            computeDiff<FirestoreObject>(
+                { obj: Timestamp.fromMillis(1) },
+                { obj: { a: 1 } }
+            )
+        ).toEqual({ obj: { a: 1 } })
+    })
+
+    it('computeDiff still diffs a map over a map key by key', () => {
+        expect(
+            computeDiff<FirestoreObject>({ obj: { a: 1 } }, { obj: {} })
+        ).toEqual({ obj: { a: deleteField() } })
+        expect(
+            computeDiff<FirestoreObject>({ obj: { a: 1 } }, { obj: { a: 1 } })
+        ).toEqual({})
+        expect(
+            computeDiff<FirestoreObject>(
+                { obj: { a: 1 } },
+                { obj: { a: 1, b: undefined } }
+            )
+        ).toEqual({})
+    })
+
+    it('flattening keeps an empty map as a value', () => {
+        expect(flattenDiff({ obj: {}, a: { b: {} } })).toEqual({
+            obj: {},
+            'a.b': {},
+        })
+        expect(flattenDiffToFieldPaths({ obj: {}, a: { b: 1 } })).toEqual([
+            { segments: ['obj'], value: {} },
+            { segments: ['a', 'b'], value: 1 },
+        ])
     })
 })

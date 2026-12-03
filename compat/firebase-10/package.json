@@ -1,0 +1,12 @@
+{
+    "name": "firestate-firebase-10-consumer",
+    "private": true,
+    "type": "module",
+    "dependencies": {
+        "@hvakr/firestate": "file:./firestate.tgz",
+        "@types/react": "18.3.12",
+        "firebase": "10.0.0",
+        "react": "18.3.1",
+        "zod": "4.4.3"
+    }
+}

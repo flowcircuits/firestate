@@ -26,3 +26,5 @@ jobs:
               run: pnpm build
             - name: Test
               run: pnpm test
+            - name: Typecheck a consumer against Firebase 10.0.0
+              run: pnpm check:firebase-10

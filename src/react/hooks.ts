@@ -90,6 +90,7 @@ const EMPTY_RECORD: Record<string, never> = {}
 const DISABLED_DOCUMENT_HANDLE: DocumentHandle<FirestoreObject> = {
     data: undefined,
     update: NOOP,
+    replaceAt: NOOP,
     set: NOOP,
     delete: NOOP,
     isLoaded: false,
@@ -107,6 +108,7 @@ const DISABLED_ADD = () => undefined
 const DISABLED_COLLECTION_HANDLE: CollectionHandle<FirestoreObject> = {
     data: EMPTY_RECORD,
     update: NOOP,
+    replaceAt: NOOP,
     add: DISABLED_ADD,
     remove: NOOP,
     isLoaded: false,
@@ -593,6 +595,7 @@ export function useDocument<TData extends FirestoreObject, TSelected>(
     const methods = useMemo(
         () => ({
             update: callLive(getHandle, 'update'),
+            replaceAt: callLive(getHandle, 'replaceAt'),
             set: callLive(getHandle, 'set'),
             delete: callLive(getHandle, 'delete'),
             sync: callLive(getHandle, 'sync'),
@@ -617,6 +620,7 @@ export function useDocument<TData extends FirestoreObject, TSelected>(
             return {
                 data: selection as TSelected,
                 update: methods.update,
+                replaceAt: methods.replaceAt,
                 set: methods.set,
                 delete: methods.delete,
                 sync: methods.sync,
@@ -628,6 +632,7 @@ export function useDocument<TData extends FirestoreObject, TSelected>(
         return {
             data: s.data,
             update: methods.update,
+            replaceAt: methods.replaceAt,
             set: methods.set,
             delete: methods.delete,
             isLoaded: s.isLoaded,
@@ -958,6 +963,7 @@ export function useCollection<TData extends FirestoreObject, TSelected>(
     const methods = useMemo(
         () => ({
             update: callLive(getHandle, 'update'),
+            replaceAt: callLive(getHandle, 'replaceAt'),
             add: callLive(getHandle, 'add'),
             remove: callLive(getHandle, 'remove'),
             load: callLive(getHandle, 'load'),
@@ -978,6 +984,7 @@ export function useCollection<TData extends FirestoreObject, TSelected>(
             return {
                 data: selection as TSelected,
                 update: methods.update,
+                replaceAt: methods.replaceAt,
                 add: methods.add,
                 remove: methods.remove,
                 load: methods.load,
@@ -990,6 +997,7 @@ export function useCollection<TData extends FirestoreObject, TSelected>(
         return {
             data: s.data,
             update: methods.update,
+            replaceAt: methods.replaceAt,
             add: methods.add,
             remove: methods.remove,
             isLoaded: s.isLoaded,

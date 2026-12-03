@@ -46,9 +46,13 @@ pnpm install
 pnpm typecheck
 pnpm test
 pnpm build
+pnpm check:firebase-10
 ```
 
-CI runs `pnpm typecheck`, `pnpm build`, and `pnpm test` on Node 22.
+CI runs `pnpm typecheck`, `pnpm build`, `pnpm test`, and `pnpm check:firebase-10`
+on Node 22. `check:firebase-10` packs the package and type-checks
+`compat/firebase-10/consumer.ts` against firebase@10.0.0, the floor of the peer
+range, with `skipLibCheck: false`.
 
 ## Source Map
 
@@ -94,7 +98,8 @@ Preserve these unless the task explicitly changes them.
   full writes (`document.set`, `collection.add`) but stores the caller's
   original object. Do not store the parsed result unless intentionally changing
   this contract.
-- Partial `update(diff)` calls are not Zod-validated because diffs may include
+- Partial `update(diff)` and `replaceAt(path, value)` calls are not
+  Zod-validated because they write part of a document and may include
   Firestore sentinels such as `serverTimestamp()`, `arrayUnion()`, or
   `deleteField()`.
 - Document `update()` requires existing current data. Use `set()` to create or
@@ -118,13 +123,13 @@ Preserve these unless the task explicitly changes them.
   drives re-renders; the hook gates purely on that slice (default value-based
   `valuesEqualForNoOp`, or a supplied `isEqual`). A selected handle exposes ONLY
   that slice as `data` plus the writer surface
-  (`update`/`set`/`delete`/`add`/`remove`/`load`/`sync`) and `ref` — status
+  (`update`/`replaceAt`/`set`/`delete`/`add`/`remove`/`load`/`sync`) and `ref` — status
   fields are absent unless the selector folds them in, so a status flip the
   selector ignores (e.g. `isSynced` churning on a save) cannot re-render it.
   Writers/`ref` are read from the subscription's handle (the snapshot is the
   state; the handle is read separately), not from the memoized selection.
-- Every method on a hook's handle (`update`/`set`/`delete`/`add`/`remove`/
-  `load`/`sync`) looks up the facade's *current* subscription when it is
+- Every method on a hook's handle (`update`/`replaceAt`/`set`/`delete`/`add`/
+  `remove`/`load`/`sync`) looks up the facade's *current* subscription when it is
   called, not when the hook renders, and keeps one identity per resolved
   `shared` facade (safe in `useCallback`/`useEffect` deps). The facade can switch
   subscriptions after render — `acquire()` adopts a sibling's committed entry,
@@ -187,7 +192,7 @@ Preserve these unless the task explicitly changes them.
   true` hooks (leaves that only read-select) on the same resource resolve the
   same entry and the same shared optimistic state. The shared subscription is
   always built writable; a read-only facade neuters only its own handle's
-  writers (`update`/`set`/`delete`/`add`/`remove`) and `sync` (its `load` and
+  writers (`update`/`replaceAt`/`set`/`delete`/`add`/`remove`) and `sync` (its `load` and
   reads pass through), and it does not touch the shared `undoable` flag. A hook
   may pass `readOnly: false` to opt back into writing a read-only-by-default
   definition without forking the shared state.
@@ -212,6 +217,39 @@ Preserve these unless the task explicitly changes them.
   redo oldest to newest.
 - Firestore updates use flattened diffs for `updateDoc`; full document
   replacement and creation use `setDoc`.
+- `update(diff)` merges nested maps; that default does not change.
+  `replaceAt(path, value)` (document: field segments; collection: document id,
+  then field segments) replaces the subtree at `path` when it builds the next
+  `localState` (`replaceAtPath`) and otherwise shares `update`'s pipeline
+  (no-op collapse, undo, notify, autosave, rebase). It never writes on its own:
+  the sync stays `computeDiff(syncState, localState)`, so replacing an existing
+  map writes leaves and each removed key goes out as a `deleteField()` leaf.
+  Concurrency follows from that: a remote edit to another field survives,
+  including a key added inside the replaced map, and a remote edit to a key the
+  replacement removed loses to the local deletion. The exception is an empty
+  map at a path that was missing or not a map: it is written whole (`obj = {}`)
+  and overwrites a concurrent child this client has not seen. Like `update`, it
+  needs current data; on a collection it ignores a document id the collection
+  does not hold as an own key (`toString` is not a document; it never creates
+  documents). It throws for a malformed path (empty, sparse, or with an empty
+  segment) and for `undefined` or a bare `FieldValue` as the whole value. Its
+  types (`DocumentFieldPath`, `CollectionFieldPath`, `ValueAtPath`,
+  `ReplaceAtValue`) enumerate paths through maps only, up to 10 segments, and
+  reject the same root values, also for `unknown`/`any` fields. TypeScript's
+  excess-property check is the only thing that rejects another variant's keys,
+  so it misses a value passed through a variable or a spread; do not document
+  stale-key rejection as a guarantee.
+- `deepClone` copies only plain objects and arrays. Every other object
+  (Firestore values, `Date`, a modular `DocumentReference`, which has no
+  `isEqual` and holds a Firestore instance with cycles) is kept by reference.
+- Public declarations must compile against firebase@10.0.0 with
+  `skipLibCheck: false`: import no type that 10.0.0 lacks (such as
+  `VectorValue`; match it by shape instead), and keep the peer range.
+- `computeDiff` diffs a map that replaces a non-map value against `{}` (not the
+  old value's own keys), and writes `{}` when that map has no keys; both
+  flatten helpers keep an empty object as a value. So an empty map that
+  replaces `null` or another type reaches the server. A map over a map is
+  diffed key by key as before.
 - Pending `localState` is rebased onto **every** incoming snapshot, not only
   the one confirming an inflight write. The prior `syncState` is the baseline:
   `localState = applyDiff(newSnapshot, computeDiff(baseline, localState))`, then
@@ -248,6 +286,11 @@ Add or update focused tests near the behavior being changed:
   `src/__tests__/conflict-resolution.test.ts`,
   `src/__tests__/reconcile.test.ts`, and `src/__tests__/fieldpath.test.ts`.
 - Diff behavior: `src/utils/diff.test.ts`.
+- `replaceAt` on document and collection subscriptions (writes, undo,
+  coalescing, rebase, input checks, `Date`/`DocumentReference` values, types):
+  `src/__tests__/replace-at.test.ts`.
+- Published declarations against firebase@10.0.0:
+  `compat/firebase-10/consumer.ts`, run by `pnpm check:firebase-10`.
 - Structural sharing and dev-mode freezing (identity across edits, snapshots,
   and rebases): `src/__tests__/structural-sharing.test.ts`.
 - Snapshot burst batching: `src/__tests__/snapshot-batching.test.ts`.

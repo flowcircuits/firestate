@@ -27,6 +27,11 @@ export type {
     // Utility types
     UpdateOptions,
     DeepPartial,
+    // replaceAt paths and values
+    DocumentFieldPath,
+    CollectionFieldPath,
+    ValueAtPath,
+    ReplaceAtValue,
     FirestoreObject,
     FirestateConfig,
     ErrorContext,
