@@ -236,6 +236,25 @@ describe.each(['document', 'collection'] as const)(
             }
         )
 
+        it('settles the kept edit when the write fails before its echo', async () => {
+            const { sub, snapshot, update, data } = setup(kind)
+
+            snapshot({ f: 'A', remote: 0 })
+            update('B')
+            const first = sub.sync()
+            await h.flushMicrotasks()
+            update('A')
+            await sub.sync()
+            expect(sub.getState().isSynced).toBe(false)
+
+            h.rejectNextCommit('unavailable')
+            await first
+            expect(data().f).toBe('A')
+            expect(sub.getState().isSynced).toBe(true)
+            expect(sub.getState().error).toBeDefined()
+            expect(h.commitCount()).toBe(1)
+        })
+
         it('writes the edit with autosave when the echo is slower than the delay', async () => {
             useAutosave()
             const { sub, snapshot, update, data, expectWrite } = setup(kind)
@@ -446,6 +465,26 @@ describe.each(['document', 'collection'] as const)(
     }
 )
 
+describe('document undo of a delete that fails before its echo', () => {
+    it('settles the restore without a write', async () => {
+        const { sub, snapshot, data } = setup('document')
+
+        snapshot({ f: 'A', remote: 0 })
+        ;(sub.getHandle() as DocumentHandle<Data>).delete()
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        await store.undoManager.undo()
+        await sub.sync()
+        expect(sub.getState().isSynced).toBe(false)
+
+        h.rejectNextCommit('unavailable')
+        await first
+        expect(data()).toEqual({ f: 'A', remote: 0 })
+        expect(sub.getState().isSynced).toBe(true)
+        expect(h.commitCount()).toBe(1)
+    })
+})
+
 describe('document undo of a delete that is in flight', () => {
     it('restores the document with autosave after the delete echo', async () => {
         useAutosave()
@@ -570,5 +609,34 @@ describe('collection undo of a transform synced before its echo', () => {
         ])
         h.resolveNextCommit()
         await second
+    })
+})
+
+describe('collection constraints added before the listener attaches', () => {
+    it('judge an add by the query the listener runs', async () => {
+        const queryConstraints: QueryConstraint[] = []
+        const sub = createCollectionSubscription({
+            store,
+            definition: itemsDef,
+            queryConstraints,
+            onPushUndo: push,
+        })
+        stop = sub.stop
+        queryConstraints.push(orderBy('remote'), limit(1))
+        sub.load()
+        const handle = () => sub.getHandle() as CollectionHandle<Data>
+
+        h.fireCollectionSnapshot({ X: { f: 'A', remote: 0 } })
+        // With limit(1), Y falls outside the query and gets no echo.
+        handle().add('Y', { f: 'A', remote: 1 })
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        h.resolveNextCommit()
+        await first
+
+        await store.undoManager.undo()
+        await sub.sync()
+        expect(sub.getState().isSynced).toBe(true)
+        expect(h.commitCount()).toBe(1)
     })
 })

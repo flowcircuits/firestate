@@ -195,8 +195,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     } = definition
 
     const isReadOnly = readOnly ?? definitionReadOnly ?? false
-    const isWholeCollection =
-        !definitionConstraints?.length && !extraConstraints?.length
+    // Set when the listener attaches, from the constraints its query uses.
+    let isWholeCollection = true
     // Prefer the caller-resolved path. Fall back to a string `definition.path`
     // for ergonomic direct use; if both are missing, the caller forgot to
     // resolve a function path.
@@ -634,6 +634,11 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         } catch (error) {
             console.error('Collection sync failed:', error)
             state.inflightLocalState = undefined
+            // A failed batch sends nothing, so an edit that sync() kept for
+            // its echo and that matches syncState needs no write.
+            if (isDeepEqual(state.localState, state.syncState)) {
+                state.localState = undefined
+            }
             // Surface to React: handle.error reflects the failure and the
             // listener will keep state.localState so consumers can retry by
             // calling sync(). Autosave is not automatically rescheduled to
@@ -784,6 +789,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         loaded = false
         minLoadTimeElapsed = false
 
+        isWholeCollection =
+            !definitionConstraints?.length && !extraConstraints?.length
         const q = buildCollectionQuery(
             collectionRef,
             definitionConstraints,

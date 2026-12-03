@@ -467,6 +467,14 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
     }
 
+    // A failed write sends nothing, so an edit that sync() kept for its echo
+    // and that matches syncState needs no write.
+    const dropEditMatchingSyncState = () => {
+        if (state.syncState && isDeepEqual(state.localState, state.syncState)) {
+            state.localState = undefined
+        }
+    }
+
     const sync = async () => {
         if (state.localState === undefined) {
             return
@@ -485,6 +493,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 console.error('Sync failed:', error)
                 state.waitingForUpdate = false
                 state.inflightLocalState = undefined
+                dropEditMatchingSyncState()
                 state.error = error as Error
                 store.reportError(error as Error, {
                     type: 'document',
@@ -584,6 +593,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             console.error('Sync failed:', error)
             state.waitingForUpdate = false
             state.inflightLocalState = undefined
+            dropEditMatchingSyncState()
             // Surface to React: handle.error reflects the failure and the
             // listener will keep state.localState so consumers can retry by
             // calling sync() or by issuing another update. Autosave is not
