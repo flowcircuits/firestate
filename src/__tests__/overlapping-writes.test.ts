@@ -4,12 +4,15 @@
  * sync() after the undo), the writes resolve or reject in submission order
  * (Firestore completes writes in order), and the first snapshot that shows
  * the writes arrives before the undo, after it, between the results, or after
- * both. A small server model applies the writes that succeed. Each snapshot
- * shows the server with the still-pending writes applied, as Firestore's local
- * view does, and later snapshots arrive whenever that view changes. At the end
- * the test syncs and confirms until nothing is left to send. Every case must
- * then show what the server holds, be synced, and, unless a known limitation
- * below applies, hold the user's last edit.
+ * both. A small server model applies the writes that succeed. As in
+ * Firestore, each change of the local view (the server with the still-pending
+ * writes applied) raises one snapshot, in order; until the case's timing they
+ * wait in a queue, as late echoes do. At the end the test syncs and confirms
+ * until nothing is left to send. Every case must then be synced and show what
+ * the server holds, and the server must hold the user's last edit, or, where
+ * a known limitation below applies, exactly what the two writes' results
+ * produce. Firestore completes writes in submission order, so the results
+ * come in that order.
  */
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest'
 
@@ -90,11 +93,20 @@ const cases: Case[] = pairs.flatMap(([kind, pair]) => {
 const name = (c: Case): string =>
     `${c.kind} ${c.pair}, ${c.undos} undo(s)${c.syncAfterUndo ? ' + sync' : ''}, ${c.outcomes.join('/')}, first snapshot ${c.timing}`
 
-// Outcomes this suite does not require. Each is the same on master.
+// Cases where the user's last edit is lost, as on master. In these the
+// server must end with exactly what the two writes' results produce.
 const knownLimitation = (c: Case): string | undefined => {
     const results = c.outcomes.join('/')
-    if (c.undos === 0 && c.outcomes[1] === 'reject' && c.timing !== 'after') {
-        return 'Firestore rolls back a rejected write that a snapshot already showed'
+    if (c.undos === 0 && c.outcomes[1] === 'reject') {
+        return 'Firestore rolls back a rejected write after its echo showed it'
+    }
+    if (
+        c.undos === 1 &&
+        !c.syncAfterUndo &&
+        c.pair !== 'delete,delete' &&
+        c.timing !== 'before the undo'
+    ) {
+        return "the first write's queued snapshot matches the undo and consumes the marker before the second write's echo"
     }
     if (
         c.pair === 'update,update' &&
@@ -110,7 +122,7 @@ const knownLimitation = (c: Case): string | undefined => {
         c.timing !== 'before the undo' &&
         results !== 'reject/reject'
     ) {
-        return "the document's own delete is taken as a remote delete over the field undo"
+        return "the delete's own echo is taken as a remote delete, which wins over the field undo"
     }
     if (
         c.pair === 'delete,delete' &&
@@ -118,7 +130,7 @@ const knownLimitation = (c: Case): string | undefined => {
         results === 'resolve/reject' &&
         c.timing === 'after'
     ) {
-        return 'the held restore is dropped with the failed second delete, although the first delete succeeded'
+        return 'the restore sync() held is dropped with the failed second delete, although the first delete succeeded'
     }
     return undefined
 }
@@ -152,6 +164,37 @@ const apply = (stored: Stored, commit: CommitRecord): Stored | 'fail' => {
         }
     }
     return next
+}
+
+// The whole stored value, without the id a collection adds to each document.
+const describeStored = (stored: Stored | Record<string, unknown>): string => {
+    if (stored === null) return 'deleted'
+    const { id: _id, ...fields } = stored as Record<string, unknown>
+    return JSON.stringify(
+        Object.fromEntries(
+            Object.entries(fields).sort(([a], [b]) => a.localeCompare(b))
+        )
+    )
+}
+
+// What the server holds after the two writes' results alone.
+const resultsOnly = (c: Case): string => {
+    const writes: Stored[] =
+        c.pair === 'update,update'
+            ? [
+                  { f: 'B', remote: 0 },
+                  { f: 'C', remote: 0 },
+              ]
+            : c.pair === 'update,delete'
+              ? [{ f: 'B', remote: 0 }, null]
+              : [null, null]
+    return describeStored(
+        writes.reduce<Stored>(
+            (stored, write, i) =>
+                c.outcomes[i] === 'resolve' ? write : stored,
+            { f: 'A', remote: 0 }
+        )
+    )
 }
 
 let store: FirestateStore
@@ -201,16 +244,31 @@ const run = async (c: Case) => {
             const next = apply(shown, commit)
             return next === 'fail' ? shown : next
         }, server)
-    let shownKey: string | undefined
+    // Firestore raises a snapshot for each change of its local view and
+    // delivers them in order. Until the case's timing they wait in a queue,
+    // as late echoes do.
+    const queue: { shown: Stored; hasPendingWrites: boolean }[] = []
+    let lastKey = JSON.stringify(server)
     let live = false
-    const deliver = (force = false) => {
+    const drain = () => {
+        live = true
+        for (const { shown, hasPendingWrites } of queue.splice(0)) {
+            if (c.kind === 'document') {
+                h.fireDocSnapshot(shown, { hasPendingWrites })
+            } else {
+                h.fireCollectionSnapshot(shown ? { X: shown } : {}, {
+                    hasPendingWrites,
+                })
+            }
+        }
+    }
+    const record = () => {
         const shown = view()
         const key = JSON.stringify(shown)
-        if (!force && key === shownKey) return
-        shownKey = key
-        const meta = { hasPendingWrites: h.pendingCommits().length > 0 }
-        if (c.kind === 'document') h.fireDocSnapshot(shown, meta)
-        else h.fireCollectionSnapshot(shown ? { X: shown } : {}, meta)
+        if (key === lastKey) return
+        lastKey = key
+        queue.push({ shown, hasPendingWrites: h.pendingCommits().length > 0 })
+        if (live) drain()
     }
     const finish = async (outcome: Outcome) => {
         const [commit] = h.pendingCommits()
@@ -225,11 +283,12 @@ const run = async (c: Case) => {
             h.resolveNextCommit()
         }
         await h.flushMicrotasks()
-        if (live) deliver()
+        record()
     }
     const sync = async () => {
         void sub.sync()
         await h.flushMicrotasks()
+        record()
     }
     const update = (f: string) => {
         if (c.kind === 'document') {
@@ -240,7 +299,8 @@ const run = async (c: Case) => {
     }
     const remove = () => (sub.getHandle() as DocumentHandle<Data>).delete()
 
-    deliver(true)
+    if (c.kind === 'document') h.fireDocConfirmed(server)
+    else h.fireCollectionSnapshot({ X: server })
     const edits: Stored[] = [{ f: 'A', remote: 0 }]
     if (c.pair === 'delete,delete') {
         remove()
@@ -262,27 +322,17 @@ const run = async (c: Case) => {
     }
     expect(h.pendingCommits()).toHaveLength(2)
 
-    if (c.timing === 'before the undo') {
-        live = true
-        deliver()
-    }
+    if (c.timing === 'before the undo') drain()
     for (let i = 0; i < c.undos; i++) {
         await store.undoManager.undo()
         edits.pop()
     }
     if (c.syncAfterUndo) await sync()
-    if (c.timing === 'before the results') {
-        live = true
-        deliver()
-    }
+    if (c.timing === 'before the results') drain()
     await finish(c.outcomes[0])
-    if (c.timing === 'between') {
-        live = true
-        deliver()
-    }
+    if (c.timing === 'between') drain()
     await finish(c.outcomes[1])
-    live = true
-    deliver()
+    drain()
 
     // Send and confirm until nothing is left to send.
     for (let round = 0; round < 5; round++) {
@@ -297,9 +347,9 @@ const run = async (c: Case) => {
             ? (data as Data | undefined)
             : (data as Record<string, Data>).X
     return {
-        server: server?.f ?? 'deleted',
-        shown: shown?.f ?? 'deleted',
-        intent: edits[edits.length - 1]?.f ?? 'deleted',
+        server: describeStored(server),
+        shown: describeStored(shown ?? null),
+        intent: describeStored(edits[edits.length - 1] ?? null),
         isSynced: sub.getState().isSynced,
         pending: h.pendingCommits().length,
     }
@@ -311,8 +361,8 @@ describe('two overlapping writes', () => {
         expect(result.pending).toBe(0)
         expect(result.isSynced).toBe(true)
         expect(result.shown).toBe(result.server)
-        if (knownLimitation(c) === undefined) {
-            expect(result.server).toBe(result.intent)
-        }
+        expect(result.server).toBe(
+            knownLimitation(c) === undefined ? result.intent : resultsOnly(c)
+        )
     })
 })
