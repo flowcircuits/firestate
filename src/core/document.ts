@@ -598,6 +598,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // — previously the rebase only ran inside the `waitingForUpdate`
         // window, so a snapshot from another client left `localState` sitting
         // on a stale base.
+        const inflight = state.inflightLocalState
         state.waitingForUpdate = false
         state.inflightLocalState = undefined
         // Capture and consume the last committed write before the rebase: a
@@ -626,7 +627,16 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 userEdits as Record<string, unknown>,
                 committed as Record<string, unknown> | null | undefined
             )
-            const rebasedLocalState = applyDiff(newSyncData, userEdits)
+            let rebasedLocalState = applyDiff(newSyncData, userEdits)
+            if (inflight != null) {
+                // Edits made after sync() must also be measured against the
+                // submitted payload. A return to prevSync is invisible in
+                // userEdits, but must still override this write's echo.
+                rebasedLocalState = applyDiff(
+                    rebasedLocalState,
+                    computeDiff(inflight, currentLocal)
+                )
+            }
             // If the rebase leaves nothing that differs from the server, the
             // edit has been fully absorbed → drop localState so isSynced flips
             // back to true and no redundant write is queued.

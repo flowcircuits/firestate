@@ -309,6 +309,13 @@ follow the server (so a collaborator's change to another field is adopted), and
 the user's actual edits are preserved. If the rebase leaves nothing differing
 from the server, `localState` is dropped and the subscription is back in sync.
 
+For both documents and collections, the first snapshot after a write is
+submitted also reapplies edits measured against that write's captured payload.
+This preserves a newer local edit made before the listener echo, even when it
+returns a field to its previous snapshot value (`A → write B → edit A`). The
+echo of B must leave A visible and dirty so the next sync writes A. Unedited
+fields still follow the incoming snapshot.
+
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the
 inflight window) is what prevents a concurrent snapshot from leaving a pending
