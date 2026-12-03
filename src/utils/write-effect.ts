@@ -6,7 +6,8 @@ const DELETE_FIELD = deleteField()
 // A value can leave the stored data as it is even when a diff reports it:
 // Firestore ignores `undefined` (or stores it as null in an array), a diff
 // reports `NaN` (or a vector that holds it) as changed even when it is not,
-// and Firestore truncates a Timestamp finer than a microsecond. Arrays and
+// Firestore truncates a Timestamp finer than a microsecond, and the SDK
+// converts other objects, such as a Date (stored as a Timestamp). Arrays and
 // the maps in them are written whole, so check their contents too.
 const storedAsWritten = (value: unknown): boolean => {
     if (value === undefined || Number.isNaN(value)) return false
@@ -17,11 +18,10 @@ const storedAsWritten = (value: unknown): boolean => {
     if (Object.getPrototypeOf(value) === Object.prototype) {
         return Object.values(value).every(storedAsWritten)
     }
-    // A Firestore value that does not equal itself, such as a vector that
-    // holds NaN, may also be stored as it is.
+    // Any other object counts only as a Firestore value that equals itself.
     return (
-        !('isEqual' in value) ||
-        typeof value.isEqual !== 'function' ||
+        'isEqual' in value &&
+        typeof value.isEqual === 'function' &&
         value.isEqual(value) === true
     )
 }
@@ -31,7 +31,8 @@ const storedAsWritten = (value: unknown): boolean => {
  * `deleteField()` count. A FieldValue transform (`arrayUnion`, `arrayRemove`,
  * `increment`, `serverTimestamp`) does not: some leave the value as it is,
  * and Firestore then raises no listener event for the write. Nor does a value
- * that holds `undefined`, `NaN`, or a `Timestamp` finer than a microsecond.
+ * that holds `undefined`, `NaN`, a `Date`, or a `Timestamp` finer than a
+ * microsecond.
  */
 export const diffCertainlyChangesData = (
     diff: Record<string, unknown>

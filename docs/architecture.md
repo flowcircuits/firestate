@@ -331,10 +331,12 @@ after it resolves: Firestore delivers the local echo on a timer, so the
 acknowledgement can arrive first. An edit held for an echo that never comes
 would be reapplied by a later snapshot over a remote value. So these do not
 count as certain changes: a FieldValue transform (for example `arrayUnion` of a
-present element), a value that holds `undefined`, an array hole, `NaN`, or a
-`Timestamp` finer than a microsecond (each can leave the stored value as it
-is), and, for a collection query with constraints, a created document (it may
-never enter the query).
+present element), a value that holds `undefined`, an array hole, `NaN`, a
+`Date` (stored as a `Timestamp`), or a `Timestamp` finer than a microsecond
+(each can leave the stored value as it is), and, for a collection query with
+constraints, a created document (it may never enter the query). `sync()`
+judges this once, from the write's own diff, when it sends the write: the
+clone it keeps for the rebase turns some values, such as a `Date`, into maps.
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the

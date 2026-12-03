@@ -88,6 +88,12 @@ interface DocumentInternalState<T extends FirestoreObject> {
     waitingForUpdate: boolean
     inflightLocalState: T | null | undefined
     /**
+     * Whether the in-flight write certainly changes the stored data, judged
+     * by sync() from the write's own diff. The cloned `inflightLocalState`
+     * cannot tell: cloning turns some values, such as a Date, into maps.
+     */
+    inflightChangesData: boolean
+    /**
      * The payload of the last write the server durably accepted (set the
      * moment the write promise resolves, consumed by the next snapshot's
      * rebase). Lets the rebase recognize a committed FieldValue sentinel and
@@ -191,6 +197,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         error: undefined,
         waitingForUpdate: false,
         inflightLocalState: undefined,
+        inflightChangesData: false,
         committedWrite: undefined,
         isSetOperation: false,
         displayOverrides: new Map(),
@@ -469,6 +476,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // handleMissingDocument. Undo was already pushed at mutation time.
         if (state.localState === null) {
             state.inflightLocalState = null
+            state.inflightChangesData = true
             state.waitingForUpdate = true
 
             try {
@@ -496,12 +504,10 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             // moves the server off syncState, so the edit stays pending. Its
             // echo's rebase measures the edit against the submitted payload;
             // the next sync writes it. A write that may change nothing gets
-            // no echo, so it does not hold the edit (diffCertainlyChangesData).
-            const inflight = state.inflightLocalState
-            if (inflight === null) return
+            // no echo, so it does not hold the edit.
             if (
-                inflight !== undefined &&
-                diffCertainlyChangesData(computeDiff(state.syncState, inflight))
+                state.inflightLocalState !== undefined &&
+                state.inflightChangesData
             ) {
                 return
             }
@@ -537,6 +543,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // serverTimestamp churn / increment double-apply. Mirrors collection.ts.
         const committing = deepClone(state.localState)
         state.inflightLocalState = committing
+        state.inflightChangesData =
+            diff === undefined || diffCertainlyChangesData(diff)
 
         state.waitingForUpdate = true
 

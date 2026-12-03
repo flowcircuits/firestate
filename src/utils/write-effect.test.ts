@@ -3,6 +3,7 @@ import {
     arrayRemove,
     arrayUnion,
     deleteField,
+    GeoPoint,
     increment,
     serverTimestamp,
     Timestamp,
@@ -17,6 +18,7 @@ describe('diffCertainlyChangesData', () => {
         ['an array', { tags: ['A', 'B'] }],
         ['a Firestore value type', { at: Timestamp.fromMillis(0) }],
         ['a vector', { v: vector([1, 2]) }],
+        ['a GeoPoint', { at: new GeoPoint(1, 2) }],
         ['a timestamp in whole microseconds', { at: new Timestamp(0, 1000) }],
         [
             'an array of timestamps in whole microseconds',
@@ -48,6 +50,8 @@ describe('diffCertainlyChangesData', () => {
         ['an array that holds undefined', { list: [{ v: undefined }] }],
         ['an array with a hole', { list: Array(1) }],
         ['a vector that holds NaN', { v: vector([1, NaN]) }],
+        ['a Date', { at: new Date(0) }],
+        ['an array that holds a Date', { list: [new Date(0)] }],
         ['nested transforms', { X: { tags: arrayUnion('A') } }],
         ['an empty diff', {}],
     ])('does not count %s alone', (_, diff) => {

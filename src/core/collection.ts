@@ -120,6 +120,11 @@ interface CollectionInternalState<T extends FirestoreObject> {
     localState: Record<string, T> | undefined
     /** Submitted local state, consumed by the next snapshot's rebase. */
     inflightLocalState: Record<string, T> | undefined
+    /**
+     * Whether the in-flight batch certainly changes the query result, judged
+     * by sync() from the batch's own diff (see document.ts).
+     */
+    inflightChangesData: boolean
     isLoading: boolean
     isActive: boolean
     error: Error | undefined
@@ -209,6 +214,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         syncState: undefined,
         localState: undefined,
         inflightLocalState: undefined,
+        inflightChangesData: false,
         isLoading: !lazy,
         isActive: !lazy,
         error: undefined,
@@ -543,20 +549,12 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         if (isDeepEqual(state.localState, syncState)) {
             // A batch in flight that certainly changes the query result moves
             // the server off syncState, so the edit stays pending (see
-            // document.ts). A created document reaches a filtered, ordered or
-            // limited query only if it matches, so only a query of the whole
-            // collection is sure to echo it.
-            const inflight = state.inflightLocalState
-            if (inflight !== undefined) {
-                const submitted = computeDiff(syncState, inflight)
-                const echoed = isWholeCollection
-                    ? submitted
-                    : Object.fromEntries(
-                          Object.entries(submitted).filter(([id]) =>
-                              Object.hasOwn(syncState, id)
-                          )
-                      )
-                if (diffCertainlyChangesData(echoed)) return
+            // document.ts).
+            if (
+                state.inflightLocalState !== undefined &&
+                state.inflightChangesData
+            ) {
+                return
             }
             state.localState = undefined
             notify()
@@ -573,6 +571,18 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // before the await because localState may be re-edited mid-flight.
         const committing = deepClone(state.localState)
         state.inflightLocalState = committing
+        // A created document reaches a filtered, ordered or limited query only
+        // if it matches, so only a query of the whole collection is sure to
+        // echo it.
+        state.inflightChangesData = diffCertainlyChangesData(
+            isWholeCollection
+                ? diff
+                : Object.fromEntries(
+                      Object.entries(diff).filter(([id]) =>
+                          Object.hasOwn(syncState, id)
+                      )
+                  )
+        )
 
         try {
             const batch = writeBatch(firestore)
