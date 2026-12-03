@@ -49,6 +49,15 @@ afterEach(() => stop())
 const push = (undo: () => void, redo: () => void, options?: UpdateOptions) =>
     store.undoManager.push({ undo, redo, groupId: options?.undoGroupId })
 
+// Fake timers and the default 1000 ms autosave, for one test.
+const useAutosave = () => {
+    vi.useFakeTimers()
+    onTestFinished(() => {
+        vi.useRealTimers()
+    })
+    store = createStore({ firestore: {} as never, autosave: 1000 })
+}
+
 const setup = (kind: 'document' | 'collection') => {
     const sub =
         kind === 'document'
@@ -144,6 +153,8 @@ describe.each(['document', 'collection'] as const)(
 describe.each(['document', 'collection'] as const)(
     '%s sync() of an edit back to the snapshot value',
     (kind) => {
+        // Firestore delivers the local echo on a timer, so a write can also
+        // resolve before its echo arrives.
         it.each([
             ['in flight', false],
             ['acknowledged', true],
@@ -192,11 +203,7 @@ describe.each(['document', 'collection'] as const)(
         )
 
         it('writes the edit with autosave when the echo is slower than the delay', async () => {
-            vi.useFakeTimers()
-            onTestFinished(() => {
-                vi.useRealTimers()
-            })
-            store = createStore({ firestore: {} as never, autosave: 1000 })
+            useAutosave()
             const { sub, snapshot, update, data, expectWrite } = setup(kind)
 
             snapshot({ f: 'A', remote: 0 })
@@ -240,40 +247,35 @@ describe.each(['document', 'collection'] as const)(
     }
 )
 
-describe('document sync() of an undo while its delete is in flight', () => {
-    it('keeps the restore through the delete echo, then writes it', async () => {
+describe('document undo of a delete that is in flight', () => {
+    it('restores the document with autosave after the delete echo', async () => {
+        useAutosave()
         const { sub, snapshot, data } = setup('document')
 
         snapshot({ f: 'A', remote: 0 })
         ;(sub.getHandle() as DocumentHandle<Data>).delete()
-        const first = sub.sync()
-        await h.flushMicrotasks()
+        await vi.advanceTimersByTimeAsync(1000)
         expect(h.pendingCommits()[0]?.kind).toBe('delete')
 
         await store.undoManager.undo()
-        await sub.sync()
+        await vi.advanceTimersByTimeAsync(1000)
         expect(h.commitCount()).toBe(1)
         expect(sub.getState().isSynced).toBe(false)
 
         h.fireDocSnapshot(null, { hasPendingWrites: true })
         h.resolveNextCommit()
-        await first
         expect(data()).toEqual({ f: 'A', remote: 0 })
-        expect(sub.getState().isSynced).toBe(false)
-
-        const second = sub.sync()
-        await h.flushMicrotasks()
+        await vi.advanceTimersByTimeAsync(1000)
         const [commit] = h.pendingCommits()
         assert(commit)
         expect(commit.kind).toBe('set')
         expect(commit.data).toEqual({ f: 'A', remote: 0 })
+
         h.resolveNextCommit()
-        await second
+        await vi.advanceTimersByTimeAsync(0)
         snapshot({ f: 'A', remote: 0 })
+        await vi.advanceTimersByTimeAsync(1000)
         expect(data()).toEqual({ f: 'A', remote: 0 })
-        // A creation has no baseline to rebase onto, so the next sync clears
-        // the matching local copy without a write.
-        await sub.sync()
         expect(sub.getState().isSynced).toBe(true)
         expect(h.commitCount()).toBe(2)
     })

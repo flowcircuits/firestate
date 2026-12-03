@@ -658,7 +658,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
 
         // If local edits exist and aren't currently being synced, schedule an
         // autosave. Covers the case where set() ran before the first snapshot
-        // arrived and the initial sync attempt bailed early.
+        // arrived and the initial sync attempt bailed early, and an edit that
+        // sync() kept pending while a write was in flight.
         if (state.localState !== undefined) {
             scheduleAutosave()
         }
@@ -696,6 +697,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         if (state.waitingForUpdate) {
             state.waitingForUpdate = false
             state.inflightLocalState = undefined
+            // sync() keeps an edit pending while a write is in flight, such
+            // as an undo of this delete. Flush the edit that survived.
+            if (state.localState !== undefined) scheduleAutosave()
         }
         if (minLoadTimeElapsed) {
             state.isLoading = false

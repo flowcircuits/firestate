@@ -317,11 +317,18 @@ echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
 
 `sync()` drops a `localState` equal to `syncState` without a write only when no
-write is in flight; this is how an undo inside the autosave window costs no
+write is in flight. This is how an undo inside the autosave window costs no
 write. While a write is in flight, the server is moving off `syncState`, so an
-edit back to it (or an undo of an in-flight delete) stays pending with no write.
-The echo's rebase then measures it against the submitted payload, and the next
-sync writes it.
+edit back to it stays pending with no write. The echo's rebase then measures it
+against the submitted payload, and the next sync writes it. For a document, an
+undo of an in-flight delete also stays pending; the missing-document snapshot
+keeps that restore and schedules the autosave that recreates the document.
+
+A write is in flight from `sync()` until the next snapshot, even after the write
+resolves: Firestore delivers the local echo on a timer, so the acknowledgement
+can arrive first. A write that changes nothing locally (for example `arrayUnion`
+of a present element) gets no echo, so it stays in flight until another
+snapshot arrives.
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the

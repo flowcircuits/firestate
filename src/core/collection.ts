@@ -719,9 +719,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         }
         loaded = true
 
-        // If a rebase produced fresh local edits, ensure they flush. The
-        // user's update() during the inflight write already scheduled an
-        // autosave, so this is mostly defensive.
+        // If a rebase produced fresh local edits, ensure they flush. This is
+        // the only flush for an edit that sync() kept pending while a write
+        // was in flight.
         if (state.localState !== undefined) {
             scheduleAutosave()
         }
