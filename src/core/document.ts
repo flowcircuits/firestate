@@ -544,7 +544,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         const committing = deepClone(state.localState)
         state.inflightLocalState = committing
         state.inflightChangesData =
-            diff === undefined || diffCertainlyChangesData(diff)
+            diff === undefined ||
+            diffCertainlyChangesData(diff, state.syncState)
 
         state.waitingForUpdate = true
 

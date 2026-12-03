@@ -581,7 +581,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                       Object.entries(diff).filter(([id]) =>
                           Object.hasOwn(syncState, id)
                       )
-                  )
+                  ),
+            syncState
         )
 
         try {

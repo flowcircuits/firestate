@@ -317,8 +317,8 @@ echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
 
 `sync()` drops a `localState` equal to `syncState` without a write unless the
-write in flight certainly changes data: it sends a plain value or
-`deleteField()`, or it is a document delete. This is how an undo inside the
+write in flight certainly changes data: it sends a plain value or a
+`deleteField()` of a field that exists, or it is a document delete. This is how an undo inside the
 autosave window costs no write. While such a write is in flight, the server is
 moving off `syncState`, so an edit back to it stays pending with no write. The echo's rebase then measures it against the
 submitted payload, and the next sync writes it. For a document, an undo of an
