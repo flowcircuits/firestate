@@ -2,6 +2,7 @@ import {
     collection,
     doc,
     onSnapshot,
+    onSnapshotsInSync,
     query,
     writeBatch,
     deleteField,
@@ -10,6 +11,7 @@ import {
     QueryConstraint,
     type CollectionReference,
     type Query,
+    type QuerySnapshot,
 } from 'firebase/firestore'
 import type {
     CollectionDefinition,
@@ -117,7 +119,11 @@ export interface CollectionOptions<TData extends FirestoreObject> {
 interface CollectionInternalState<T extends FirestoreObject> {
     syncState: Record<string, T> | undefined
     localState: Record<string, T> | undefined
-    /** Submitted local state, consumed by the next snapshot's rebase. */
+    /**
+     * Last submitted batch payload awaiting a listener rebase. If an
+     * acknowledged batch produced no query event, the snapshots-in-sync
+     * barrier retires it instead.
+     */
     inflightLocalState: Record<string, T> | undefined
     isLoading: boolean
     isActive: boolean
@@ -219,7 +225,12 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     let minLoadTimeout: ReturnType<typeof setTimeout> | null = null
     let retryTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeElapsed = false
+    let lastPendingIds = new Set<string>()
+    let lastFromCache: boolean | undefined
+    let cancelSyncBarrier: Unsubscribe | undefined
     let loaded = false
+    // Set by a listener error that is not retried (see document.ts).
+    let listenerFailed = false
     // Cached handle — returns the same reference until notify() invalidates
     // it. Lets useSyncExternalStore consumers rely on handle identity.
     let cachedHandle: CollectionHandle<TData> | null = null
@@ -538,6 +549,16 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         const syncState = state.syncState
 
         if (isDeepEqual(state.localState, syncState)) {
+            // A batch the listener has not reported yet can still move the
+            // server off syncState. Keep an edit that differs from it until
+            // that snapshot rebases it (see document.ts).
+            if (
+                !listenerFailed &&
+                state.inflightLocalState !== undefined &&
+                !isDeepEqual(state.localState, state.inflightLocalState)
+            ) {
+                return
+            }
             state.localState = undefined
             notify()
             return
@@ -551,8 +572,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // Snapshot exactly what we're committing so the next snapshot's rebase
         // can recognize committed FieldValue sentinels and drop them. Captured
         // before the await because localState may be re-edited mid-flight.
+        const previousError = state.error
         const committing = deepClone(state.localState)
-        state.inflightLocalState = committing
 
         try {
             const batch = writeBatch(firestore)
@@ -596,13 +617,36 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 }
             }
 
-            await batch.commit()
+            // A batch builder can throw before any mutation was submitted.
+            const write = batch.commit()
+            state.inflightLocalState = committing
+            await write
             // The server durably accepted this batch — record it for the
             // next snapshot's rebase to drop committed sentinels.
             state.committedWrite = committing
+            if (unsubscribeListener && state.inflightLocalState === committing) {
+                // Commit promises can beat queued listener callbacks. Firestore
+                // sends an initial snapshots-in-sync event on registration,
+                // after those callbacks, even when this query saw no change.
+                cancelSyncBarrier?.()
+                const unsubscribe = onSnapshotsInSync(firestore, () => {
+                    unsubscribe()
+                    cancelSyncBarrier = undefined
+                    if (state.inflightLocalState !== committing) return
+                    state.inflightLocalState = undefined
+                    if (isDeepEqual(state.localState, state.syncState)) {
+                        state.localState = undefined
+                        notify()
+                    }
+                })
+                cancelSyncBarrier = unsubscribe
+            }
+            if (previousError && state.error === previousError && !listenerFailed) {
+                state.error = undefined
+                notify()
+            }
         } catch (error) {
             console.error('Collection sync failed:', error)
-            state.inflightLocalState = undefined
             // Surface to React: handle.error reflects the failure and the
             // listener will keep state.localState so consumers can retry by
             // calling sync(). Autosave is not automatically rescheduled to
@@ -617,27 +661,43 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         }
     }
 
-    const handleSnapshot = (docs: Array<{ id: string; data: TData }>) => {
+    const handleSnapshot = (snapshot: QuerySnapshot<TData>) => {
         const snapshotState: Record<string, TData> = {}
-        for (const { id, data } of docs) {
-            snapshotState[id] = { ...data, id } as TData
+        const pendingIds = new Set<string>()
+        let newlyPending = false
+        for (const doc of snapshot.docs) {
+            snapshotState[doc.id] = { ...doc.data(), id: doc.id }
+            if (doc.metadata.hasPendingWrites) {
+                pendingIds.add(doc.id)
+                if (!lastPendingIds.has(doc.id)) newlyPending = true
+            }
         }
+        // Query-level hasPendingWrites can stay true when just one document
+        // is acknowledged. Only a gain, not a loss, reports a new mutation.
+        const confirmsOrChangesSource =
+            !newlyPending &&
+            (pendingIds.size < lastPendingIds.size ||
+                lastFromCache !== snapshot.metadata.fromCache)
+        lastPendingIds = pendingIds
+        lastFromCache = snapshot.metadata.fromCache
 
         // `prevSync` is the BASELINE: the server snapshot our pending local
         // edits are measured against. Advanced to `newSyncState` here, after
         // capturing it for the rebase below.
         const prevSync = state.syncState
         const currentLocal = state.localState
-        // Every snapshot delivers new objects for every document. Reuse each
-        // object that is equal to the current view, so a snapshot that changes
-        // one document (or confirms our own write) leaves the rest untouched.
-        const newSyncState = replaceEqualDeep(
-            currentLocal ?? prevSync,
-            snapshotState
-        )
+        const shared = replaceEqualDeep(prevSync, snapshotState)
+        const dataChanged = shared !== prevSync
+        if (
+            loaded && !dataChanged && confirmsOrChangesSource &&
+            state.inflightLocalState !== undefined
+        ) return
+
+        const newSyncState = dataChanged && currentLocal
+            ? replaceEqualDeep(currentLocal, shared)
+            : shared
         state.syncState = newSyncState
-        // A successful snapshot supersedes any previous read or write error.
-        state.error = undefined
+        if (dataChanged || !loaded) state.error = undefined
 
         const inflight = state.inflightLocalState
         state.inflightLocalState = undefined
@@ -717,8 +777,10 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         // If a rebase produced fresh local edits, ensure they flush. The
         // user's update() during the inflight write already scheduled an
-        // autosave, so this is mostly defensive.
-        if (state.localState !== undefined) {
+        // autosave, so this is mostly defensive. A snapshot that changes only
+        // metadata brings no server change to save, so it does not restart
+        // autosave (see document.ts).
+        if (state.localState !== undefined && dataChanged) {
             scheduleAutosave()
         }
 
@@ -738,6 +800,13 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // has reported a terminal error, so loading is done.
             state.isLoading = false
             loaded = true
+            // No snapshot will report a batch now, so syncState is final.
+            // Drop an edit equal to it, as sync() now does (see document.ts).
+            listenerFailed = true
+            state.inflightLocalState = undefined
+            if (isDeepEqual(state.localState, state.syncState)) {
+                state.localState = undefined
+            }
             store.reportError(error, {
                 type: 'collection',
                 path: collectionPath,
@@ -750,8 +819,11 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const startListener = () => {
         if (unsubscribeListener) return
 
+        lastPendingIds.clear()
+        lastFromCache = undefined
         loaded = false
         minLoadTimeElapsed = false
+        listenerFailed = false
 
         const q = buildCollectionQuery(
             collectionRef,
@@ -759,15 +831,12 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             extraConstraints
         )
 
+        // Metadata changes make Firestore report every write to a document in
+        // the query result, even one that leaves the data unchanged.
         unsubscribeListener = onSnapshot(
             q,
-            (snapshot) => {
-                const docs = snapshot.docs.map((docSnap) => ({
-                    id: docSnap.id,
-                    data: docSnap.data() as TData,
-                }))
-                handleSnapshot(docs)
-            },
+            { includeMetadataChanges: true },
+            handleSnapshot,
             handleError
         )
 
@@ -795,6 +864,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     }
 
     const stop = () => {
+        cancelSyncBarrier?.()
+        cancelSyncBarrier = undefined
         if (retryTimeout) {
             clearTimeout(retryTimeout)
             retryTimeout = null

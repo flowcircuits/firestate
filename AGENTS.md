@@ -217,7 +217,15 @@ Preserve these unless the task explicitly changes them.
   `localState = applyDiff(newSnapshot, computeDiff(baseline, localState))`, then
   the baseline advances. Untouched fields follow the server; the client's own
   edits survive; same-field concurrent edits stay last-write-wins (local edit
-  preserved and re-sent). Do not gate this rebase on `waitingForUpdate`.
+  preserved and re-sent). Do not gate this rebase on whether a write is in
+  flight.
+- Document and collection listeners use `includeMetadataChanges: true`.
+  Preserve a return-to-baseline edit across an outstanding SDK submission,
+  even if sync runs before the local callback. A metadata-only confirmation
+  does not report a newer write, erase a write error, or restart autosave.
+  Synchronous SDK validation failures have no rollback to wait for. For an
+  acknowledged batch with no query event, use the SDK snapshots-in-sync
+  boundary rather than waiting indefinitely. Do not predict write effects.
 - State is structurally shared and immutable. Mutations copy only the changed
   path (`applyDiff`), snapshots reuse every equal document and nested object of
   the current view (`replaceEqualDeep`), and the rebase does the same against

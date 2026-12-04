@@ -153,6 +153,7 @@ export const buildFirestoreMock = (
         bus.listeners.push({ ref, onNext, onError, unsubscribe })
         return unsubscribe
     }),
+    onSnapshotsInSync: vi.fn(() => vi.fn()),
     writeBatch: vi.fn(() => {
         const ops: BatchOp[] = []
         return {
