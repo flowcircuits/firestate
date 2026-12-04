@@ -231,8 +231,10 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     let minLoadTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeElapsed = false
     let loaded = false
-    // Whether a listener can still deliver snapshots. Only then can an echo
-    // arrive for sync() to hold an edit for.
+    // Whether a listener can still deliver snapshots: set when it attaches,
+    // cleared by a terminal listener error. Only then can an echo arrive for
+    // sync() to hold an edit for. stop() leaves it: an automatic retry
+    // replaces the listener, and a later load() delivers the echo too.
     let listening = false
     // Cached handle — returns the same reference until notify() invalidates
     // it. Lets useSyncExternalStore consumers rely on handle identity.
@@ -842,7 +844,6 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     }
 
     const stop = () => {
-        listening = false
         if (unsubscribeListener) {
             unsubscribeListener()
             unsubscribeListener = null

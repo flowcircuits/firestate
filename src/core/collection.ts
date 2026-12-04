@@ -204,7 +204,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const isReadOnly = readOnly ?? definitionReadOnly ?? false
     // Set when the listener attaches, from the constraints its query uses.
     let isWholeCollection = true
-    // Whether the listener can still deliver snapshots (see document.ts).
+    // Whether the listener can still deliver snapshots; cleared only by a
+    // terminal listener error (see document.ts).
     let listening = false
     // Prefer the caller-resolved path. Fall back to a string `definition.path`
     // for ergonomic direct use; if both are missing, the caller forgot to
@@ -858,7 +859,6 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     }
 
     const stop = () => {
-        listening = false
         if (retryTimeout) {
             clearTimeout(retryTimeout)
             retryTimeout = null

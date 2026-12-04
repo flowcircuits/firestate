@@ -1007,3 +1007,90 @@ describe('document create that fails after its optimistic echo', () => {
         await second
     })
 })
+
+describe.each(['document', 'collection'] as const)(
+    '%s listener replaced by an automatic retry',
+    (kind) => {
+        it('keeps a held edit when sync() runs while the listener is replaced', async () => {
+            const sub =
+                kind === 'document'
+                    ? createDocumentSubscription({
+                          store,
+                          definition: defineDocument<Data>({
+                              collection: 'docs',
+                              id: 'd1',
+                              retryOnError: true,
+                              retryInterval: 0,
+                          }),
+                      })
+                    : createCollectionSubscription({
+                          store,
+                          definition: defineCollection<Data>({
+                              path: 'items',
+                              retryOnError: true,
+                              retryInterval: 0,
+                          }),
+                      })
+            stop = sub.stop
+            sub.load()
+            const snapshot = (f: string, pending = false) => {
+                const data = { f, remote: 0 }
+                if (kind === 'document') {
+                    h.fireDocSnapshot(data, { hasPendingWrites: pending })
+                } else {
+                    h.fireCollectionSnapshot(
+                        { X: data },
+                        { hasPendingWrites: pending }
+                    )
+                }
+            }
+            const update = (f: string) => {
+                if (kind === 'document') {
+                    ;(sub.getHandle() as DocumentHandle<Data>).update({ f })
+                } else {
+                    ;(sub.getHandle() as CollectionHandle<Data>).update({
+                        X: { f },
+                    })
+                }
+            }
+            const shown = () => {
+                const data = sub.getState().data
+                return kind === 'document'
+                    ? (data as Data).f
+                    : (data as Record<string, Data>).X!.f
+            }
+            vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+            snapshot('A')
+            update('B')
+            const first = sub.sync()
+            await h.flushMicrotasks()
+            update('A')
+            await sub.sync()
+            expect(sub.getState().isSynced).toBe(false)
+
+            // Replacing the listener notifies store subscribers; one calls
+            // sync() before the new listener attaches.
+            const unsubscribe = store.subscribeToSyncState(() => {
+                unsubscribe()
+                void sub.sync()
+            })
+            h.fireListenerError(new Error('unavailable'))
+            await new Promise((resolve) => setTimeout(resolve, 0))
+            await h.flushMicrotasks()
+
+            // The new listener's first snapshot is the echo of B.
+            snapshot('B', true)
+            expect(shown()).toBe('A')
+            expect(sub.getState().isSynced).toBe(false)
+
+            h.resolveNextCommit()
+            await first
+            const second = sub.sync()
+            await h.flushMicrotasks()
+            expect(h.commitCount()).toBe(2)
+            h.resolveNextCommit()
+            await second
+        })
+    }
+)
