@@ -15,8 +15,12 @@ const hasIsEqual = (
     'isEqual' in value &&
     typeof value.isEqual === 'function'
 
-const isDelegating = (value: unknown): boolean =>
-    value !== null && typeof value === 'object' && '_delegate' in value
+// The SDK writes an object with `_delegate` (a compat value) as its delegate,
+// and an object with `_toProto` through that hook.
+const isConvertedBySdk = (value: unknown): boolean =>
+    value !== null &&
+    typeof value === 'object' &&
+    ('_delegate' in value || '_toProto' in value)
 
 const ownValue = (record: Record<string, unknown>, key: string): unknown =>
     Object.hasOwn(record, key) ? record[key] : undefined
@@ -41,9 +45,8 @@ const storedInstant = (time: Timestamp | Date): string | undefined => {
  */
 const storesDifferently = (written: unknown, stored: unknown): boolean => {
     if (written === undefined) return false
-    // The SDK writes an object's `_delegate` in its place (compat values), so
-    // such an object can store the same data as anything.
-    if (isDelegating(written)) return false
+    // Such an object can store the same data as anything.
+    if (isConvertedBySdk(written)) return false
     if (stored === undefined) return true
     if (written instanceof Timestamp || written instanceof Date) {
         if (!(stored instanceof Timestamp)) return true
@@ -133,7 +136,7 @@ const certainlyChanges = (
         }
         if (
             isMap(value) &&
-            !isDelegating(value) &&
+            !isConvertedBySdk(value) &&
             Object.keys(value).length > 0
         ) {
             // Field paths beneath a stored Firestore value or array address

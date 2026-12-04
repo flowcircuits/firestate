@@ -204,6 +204,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const isReadOnly = readOnly ?? definitionReadOnly ?? false
     // Set when the listener attaches, from the constraints its query uses.
     let isWholeCollection = true
+    // Whether the listener can still deliver snapshots (see document.ts).
+    let listening = false
     // Prefer the caller-resolved path. Fall back to a string `definition.path`
     // for ergonomic direct use; if both are missing, the caller forgot to
     // resolve a function path.
@@ -557,7 +559,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // the server off syncState, so the edit stays pending (see
             // document.ts).
             const write = state.inflight
-            if (write?.changesData) {
+            if (write?.changesData && listening) {
                 write.heldEdit = state.localState
                 return
             }
@@ -579,15 +581,16 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             payload: committing,
             // A created document reaches a filtered, ordered or limited query
             // only if it matches, so only a query of the whole collection is
-            // sure to echo it.
+            // sure to echo it, and only for an id without a slash (a path
+            // like A/children/B creates a document in a subcollection).
             changesData: diffCertainlyChangesData(
-                isWholeCollection
-                    ? diff
-                    : Object.fromEntries(
-                          Object.entries(diff).filter(([id]) =>
-                              Object.hasOwn(syncState, id)
-                          )
-                      ),
+                Object.fromEntries(
+                    Object.entries(diff).filter(
+                        ([id]) =>
+                            Object.hasOwn(syncState, id) ||
+                            (isWholeCollection && !id.includes('/'))
+                    )
+                ),
                 syncState
             ),
         }
@@ -781,6 +784,15 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 startListener()
             }, retryInterval)
         } else {
+            // No snapshot can arrive any more: settle an edit sync() held for
+            // an echo (see document.ts).
+            listening = false
+            if (
+                state.inflight?.heldEdit !== undefined &&
+                state.inflight.heldEdit === state.localState
+            ) {
+                state.localState = undefined
+            }
             state.error = error
             // Don't leave consumers stuck on a loading spinner — the listener
             // has reported a terminal error, so loading is done.
@@ -803,6 +815,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         isWholeCollection =
             !definitionConstraints?.length && !extraConstraints?.length
+        listening = true
         const q = buildCollectionQuery(
             collectionRef,
             definitionConstraints,
@@ -845,6 +858,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     }
 
     const stop = () => {
+        listening = false
         if (retryTimeout) {
             clearTimeout(retryTimeout)
             retryTimeout = null

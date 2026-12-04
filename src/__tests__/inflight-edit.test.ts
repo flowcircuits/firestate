@@ -504,6 +504,34 @@ describe.each(['document', 'collection'] as const)(
             await second
         })
 
+        it.each(['before', 'after'])(
+            'settles an edit back to the snapshot when the listener fails %s sync() holds it',
+            async (order) => {
+                const { sub, snapshot, update, data } = setup(kind)
+
+                snapshot({ f: 'A', remote: 0 })
+                update('B')
+                const first = sub.sync()
+                await h.flushMicrotasks()
+                update('A')
+                // A failed listener delivers no snapshot, so no echo.
+                if (order === 'before') {
+                    h.fireListenerError(new Error('read denied'))
+                }
+                await sub.sync()
+                if (order === 'after') {
+                    expect(sub.getState().isSynced).toBe(false)
+                    h.fireListenerError(new Error('read denied'))
+                }
+                expect(data().f).toBe('A')
+                expect(sub.getState().isSynced).toBe(true)
+
+                h.resolveNextCommit()
+                await first
+                expect(h.commitCount()).toBe(1)
+            }
+        )
+
         it('exits without a write after an undo with no write in flight', async () => {
             const { sub, snapshot, update, data } = setup(kind)
 
@@ -720,6 +748,27 @@ describe('collection no-op batches when the older one fails', () => {
         expect(commit.ops?.[0]?.fieldArgs).toEqual([new FieldPath('f'), 'B'])
         h.resolveNextCommit()
         await third
+    })
+})
+
+describe('collection add of a path outside the collection', () => {
+    it('drops an undo of it without waiting for an echo', async () => {
+        const { sub, snapshot } = setup('collection')
+        const handle = () => sub.getHandle() as CollectionHandle<Data>
+
+        snapshot({ f: 'A', remote: 0 })
+        // The id is a path, so the document lands in a subcollection that
+        // this listener does not watch.
+        handle().add('A/children/B', { f: 'A', remote: 1 })
+        const first = sub.sync()
+        await h.flushMicrotasks()
+        h.resolveNextCommit()
+        await first
+
+        await store.undoManager.undo()
+        await sub.sync()
+        expect(sub.getState().isSynced).toBe(true)
+        expect(h.commitCount()).toBe(1)
     })
 })
 

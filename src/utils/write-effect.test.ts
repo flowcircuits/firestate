@@ -92,6 +92,15 @@ describe('diffCertainlyChangesData', () => {
             { list: [{ _delegate: { a: 1, b: 2 } }] },
         ],
         ['a compat reference', { f: { _delegate: 'A' } }],
+        [
+            'an object with its own serialization',
+            {
+                f: new (class Proto {
+                    isEqual = () => false
+                    _toProto = () => ({ stringValue: 'A' })
+                })(),
+            },
+        ],
         ['an array subclass', { tags: AppArray.from(['A', 'B']) }],
         [
             'an array with its own iterator',

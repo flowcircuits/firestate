@@ -231,6 +231,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     let minLoadTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeElapsed = false
     let loaded = false
+    // Whether a listener can still deliver snapshots. Only then can an echo
+    // arrive for sync() to hold an edit for.
+    let listening = false
     // Cached handle — returns the same reference until notify() invalidates
     // it. Lets useSyncExternalStore consumers rely on handle identity.
     let cachedHandle: DocumentHandle<TData> | null = null
@@ -548,7 +551,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             // the next sync writes it. A write that may change nothing gets
             // no echo, so it does not hold the edit.
             const write = state.inflight
-            if (write?.changesData) {
+            if (write?.changesData && listening) {
                 write.heldEdit = state.localState
                 return
             }
@@ -783,6 +786,15 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 load()
             }, retryInterval)
         } else {
+            // No snapshot can arrive any more, so no echo will: settle an
+            // edit sync() held for one, as sync() itself now would.
+            listening = false
+            if (
+                state.inflight?.heldEdit !== undefined &&
+                state.inflight.heldEdit === state.localState
+            ) {
+                state.localState = undefined
+            }
             state.error = error
             // Don't leave consumers stuck on a loading spinner — the listener
             // has reported a terminal error, so loading is done.
@@ -804,6 +816,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
 
         loaded = false
         minLoadTimeElapsed = false
+        listening = true
 
         unsubscribeListener = onSnapshot(
             docRef,
@@ -829,6 +842,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     }
 
     const stop = () => {
+        listening = false
         if (unsubscribeListener) {
             unsubscribeListener()
             unsubscribeListener = null

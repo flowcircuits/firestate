@@ -317,13 +317,14 @@ echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
 
 `sync()` drops a `localState` equal to `syncState` without a write unless the
-write in flight certainly changes data. This is how an undo inside the autosave
-window costs no write. While such a write is in flight, the server is moving off
-`syncState`, so `sync()` holds an edit back to it, with no write. The echo's
-rebase then measures the held edit against the submitted payload, and the next
-sync writes it. For a document, an undo of an in-flight delete is held the same
-way; the missing-document snapshot keeps that restore and schedules the autosave
-that recreates the document.
+write in flight certainly changes data and a listener can still deliver its echo
+(a terminal listener error settles any held edit). This is how an undo inside
+the autosave window costs no write. While such a write is in flight, the server
+is moving off `syncState`, so `sync()` holds an edit back to it, with no write.
+The echo's rebase then measures the held edit against the submitted payload, and
+the next sync writes it. For a document, an undo of an in-flight delete is held
+the same way; the missing-document snapshot keeps that restore and schedules the
+autosave that recreates the document.
 
 Each write `sync()` sends gets one in-flight record until a snapshot consumes it
 or it fails: its payload, whether it certainly changes data, and the exact
@@ -353,11 +354,12 @@ equals `NaN`, `undefined` is not stored, and an array hole or `undefined` in an
 array is `null`. Any other Firestore value (a GeoPoint, Bytes, a reference, a
 vector) counts only as a change of type, because its JavaScript comparison may
 not show what it writes. A value the SDK may convert or that the check cannot
-read (a compat wrapper, an array subclass or an array with its own iterator, a
-time with fractional parts, a `Date` out of range, a field path beneath a stored
-Firestore value or array) never counts. A FieldValue transform (for example
-`arrayUnion` of a present element) never counts, and for a collection query with
-constraints neither does a created document (it may never enter the query).
+read (a compat wrapper or an object with the SDK's serialization hook, an array
+subclass or an array with its own iterator, a time with fractional parts, a
+`Date` out of range, a field path beneath a stored Firestore value or array)
+never counts. A FieldValue transform (for example `arrayUnion` of a present
+element) never counts, and a created document counts only for a query of the
+whole collection and an id without a slash (it may never enter the query).
 `sync()` judges this once, from the write's own diff, when it sends the write:
 the clone it keeps for the rebase turns some values, such as a `Date`, into
 maps.
