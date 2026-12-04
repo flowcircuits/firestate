@@ -316,54 +316,6 @@ returns a field to its previous snapshot value (`A → write B → edit A`). The
 echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
 
-`sync()` drops a `localState` equal to `syncState` without a write unless the
-write in flight certainly changes data and a listener can still deliver its echo
-(a terminal listener error settles any held edit). This is how an undo inside
-the autosave window costs no write. While such a write is in flight, the server
-is moving off `syncState`, so `sync()` holds an edit back to it, with no write.
-The echo's rebase then measures the held edit against the submitted payload, and
-the next sync writes it. For a document, an undo of an in-flight delete is held
-the same way; the missing-document snapshot keeps that restore and schedules the
-autosave that recreates the document.
-
-Each write `sync()` sends gets one in-flight record until a snapshot consumes it
-or it fails: its payload, whether it certainly changes data, and the exact
-`localState` object `sync()` held for its echo. Every decision about a held edit
-refers to that record and that object by identity. A failure releases the
-in-flight record unless it belongs to a newer write whose echo is certain: that
-echo will consume it, and the rebase needs its payload. A newer write that may
-change nothing gets no echo, so its record goes, as on master, before its
-payload can go stale. A failed write that is still in flight drops its held edit
-only if that edit is still the current `localState`, which then matches the
-server. A later edit, such as an undo after a redo, is a new object, so it
-stays: an earlier write may have succeeded before a snapshot showed it. The
-missing-document snapshot schedules autosave only for the held edit, never for
-an edit that was already sent.
-
-A write certainly changes data when Firestore certainly stores something other
-than what the last snapshot holds at a written path, or deletes a field that
-exists, or deletes the document. A write that leaves the stored data, or the
-query result, unchanged gets no listener event, and a write stays in flight
-until the next snapshot even after it resolves: Firestore delivers the local
-echo on a timer, so the acknowledgement can arrive first. An edit held for an
-echo that never comes would be reapplied by a later snapshot over a remote
-value. The diff tells values apart by JavaScript prototype, identity and `!==`,
-but Firestore stores data, so the check compares in Firestore's terms: a
-`Timestamp` of any class and a `Date` compare as microsecond instants, `NaN`
-equals `NaN`, `undefined` is not stored, and an array hole or `undefined` in an
-array is `null`. Any other Firestore value (a GeoPoint, Bytes, a reference, a
-vector) counts only as a change of type, because its JavaScript comparison may
-not show what it writes. A value the SDK may convert or that the check cannot
-read (a compat wrapper or an object with the SDK's serialization hook, an array
-subclass or an array with its own iterator, a time with fractional parts, a
-`Date` out of range, a field path beneath a stored Firestore value or array)
-never counts. A FieldValue transform (for example `arrayUnion` of a present
-element) never counts, and a created document counts only for a query of the
-whole collection and an id without a slash (it may never enter the query).
-`sync()` judges this once, from the write's own diff, when it sends the write:
-the clone it keeps for the rebase turns some values, such as a `Date`, into
-maps.
-
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the
 inflight window) is what prevents a concurrent snapshot from leaving a pending
