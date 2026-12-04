@@ -140,7 +140,11 @@ describe('Document subscription: serverTimestamp display overrides', () => {
         // → getMergedData chain.
         snapshotCallback = undefined
         vi.mocked(firestore.onSnapshot).mockImplementation(
-            ((_ref: unknown, onNext: (snap: unknown) => void) => {
+            ((
+                _ref: unknown,
+                _options: unknown,
+                onNext: (snap: unknown) => void
+            ) => {
                 snapshotCallback = onNext
                 return () => {
                     snapshotCallback = undefined
@@ -352,7 +356,11 @@ describe('handle-driven undo stamps the router path via getUndoPath', () => {
 
         snapshotCallback = undefined
         vi.mocked(firestore.onSnapshot).mockImplementation(
-            ((_ref: unknown, onNext: (snap: unknown) => void) => {
+            ((
+                _ref: unknown,
+                _options: unknown,
+                onNext: (snap: unknown) => void
+            ) => {
                 snapshotCallback = onNext
                 return () => {
                     snapshotCallback = undefined

@@ -316,6 +316,35 @@ returns a field to its previous snapshot value (`A → write B → edit A`). The
 echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
 
+The listeners ask for metadata changes (`includeMetadataChanges: true`). Then
+Firestore reports every write to a watched document with a snapshot before the
+write settles: the written data with `hasPendingWrites`, or only the
+`hasPendingWrites` change when the write leaves the data as it is (for example
+`arrayUnion` of a present element, or a `Date` for the stored `Timestamp`). A
+rejected write gets a rollback snapshot. So the captured payload
+(`inflightLocalState`) means one thing: the listener has not yet reported the
+last write. The next snapshot consumes it. A failed write keeps it for the
+rollback snapshot, and a listener error that is not retried clears it.
+
+`sync()` drops a `localState` equal to `syncState` without a write, so an undo
+inside the autosave window costs nothing. While the payload is set, `syncState`
+may not show the write yet, and the server can still move off it. `sync()` then
+keeps an edit equal to `syncState` but different from the payload, with no
+write. The write's snapshot rebases the edit against the payload: the edit is
+written by the next sync if the write changed the data (`A → write B → edit A`),
+and dropped if it did not. A missing-document snapshot that consumes the
+payload schedules autosave for an edit the payload does not carry, such as an
+undo of an in-flight delete. Nothing predicts whether a write will change data;
+Firestore reports it either way.
+
+A snapshot that changes only metadata does not restart autosave. Otherwise a
+value that never compares equal to what Firestore stores (a `Date` for a
+`Timestamp`) would be written again after each of its own snapshots.
+
+A collection listener sees only documents in its query. A write to a document
+outside it (an add past a `limit`, or an id with a slash) gets no snapshot, so
+an edit kept for it stays unsaved until the next snapshot of the query.
+
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the
 inflight window) is what prevents a concurrent snapshot from leaving a pending

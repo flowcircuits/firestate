@@ -320,6 +320,12 @@ When you call `update()`, the change is applied immediately to local state. The 
 3. Sends only changed fields to Firestore using dot-notation (flattened keys)
 4. Handles any conflicts from concurrent changes
 
+An edit back to the last snapshot value, such as an undo inside the autosave
+window, costs no write. If Firestore has not yet reported a write that is in
+flight, that edit stays unsaved (`isSynced: false`) until the write's snapshot
+arrives, because the write can still change the server. It is then written, or
+dropped if the write changed nothing.
+
 State is structurally shared. An edit copies only the objects on the changed
 path, and a snapshot reuses every document and nested object whose value did
 not change. Unchanged data keeps its identity, so `React.memo` and `useMemo`

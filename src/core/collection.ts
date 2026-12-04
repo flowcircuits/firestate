@@ -117,7 +117,12 @@ export interface CollectionOptions<TData extends FirestoreObject> {
 interface CollectionInternalState<T extends FirestoreObject> {
     syncState: Record<string, T> | undefined
     localState: Record<string, T> | undefined
-    /** Submitted local state, consumed by the next snapshot's rebase. */
+    /**
+     * The `localState` the last batch submitted, kept until the next
+     * snapshot consumes it. See document.ts: the listener asks for metadata
+     * changes, so Firestore reports every write to a document in the query
+     * result, and a failed batch keeps the payload for its rollback snapshot.
+     */
     inflightLocalState: Record<string, T> | undefined
     isLoading: boolean
     isActive: boolean
@@ -220,6 +225,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     let retryTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeElapsed = false
     let loaded = false
+    // Set by a listener error that is not retried (see document.ts).
+    let listenerFailed = false
     // Cached handle — returns the same reference until notify() invalidates
     // it. Lets useSyncExternalStore consumers rely on handle identity.
     let cachedHandle: CollectionHandle<TData> | null = null
@@ -538,6 +545,16 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         const syncState = state.syncState
 
         if (isDeepEqual(state.localState, syncState)) {
+            // A batch the listener has not reported yet can still move the
+            // server off syncState. Keep an edit that differs from it until
+            // that snapshot rebases it (see document.ts).
+            if (
+                !listenerFailed &&
+                state.inflightLocalState !== undefined &&
+                !isDeepEqual(state.localState, state.inflightLocalState)
+            ) {
+                return
+            }
             state.localState = undefined
             notify()
             return
@@ -602,7 +619,6 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             state.committedWrite = committing
         } catch (error) {
             console.error('Collection sync failed:', error)
-            state.inflightLocalState = undefined
             // Surface to React: handle.error reflects the failure and the
             // listener will keep state.localState so consumers can retry by
             // calling sync(). Autosave is not automatically rescheduled to
@@ -717,8 +733,13 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         // If a rebase produced fresh local edits, ensure they flush. The
         // user's update() during the inflight write already scheduled an
-        // autosave, so this is mostly defensive.
-        if (state.localState !== undefined) {
+        // autosave, so this is mostly defensive. A snapshot that changes only
+        // metadata brings no server change to save, so it does not restart
+        // autosave (see document.ts).
+        if (
+            state.localState !== undefined &&
+            !valuesEqualForNoOp(prevSync, snapshotState)
+        ) {
             scheduleAutosave()
         }
 
@@ -738,6 +759,13 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // has reported a terminal error, so loading is done.
             state.isLoading = false
             loaded = true
+            // No snapshot will report a batch now, so syncState is final.
+            // Drop an edit equal to it, as sync() now does (see document.ts).
+            listenerFailed = true
+            state.inflightLocalState = undefined
+            if (isDeepEqual(state.localState, state.syncState)) {
+                state.localState = undefined
+            }
             store.reportError(error, {
                 type: 'collection',
                 path: collectionPath,
@@ -752,6 +780,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         loaded = false
         minLoadTimeElapsed = false
+        listenerFailed = false
 
         const q = buildCollectionQuery(
             collectionRef,
@@ -759,8 +788,11 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             extraConstraints
         )
 
+        // Metadata changes make Firestore report every write to a document in
+        // the query result, even one that leaves the data unchanged.
         unsubscribeListener = onSnapshot(
             q,
+            { includeMetadataChanges: true },
             (snapshot) => {
                 const docs = snapshot.docs.map((docSnap) => ({
                     id: docSnap.id,

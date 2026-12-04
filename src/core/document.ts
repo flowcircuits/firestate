@@ -84,7 +84,15 @@ interface DocumentInternalState<T extends FirestoreObject> {
     localState: T | null | undefined
     isLoading: boolean
     error: Error | undefined
-    waitingForUpdate: boolean
+    /**
+     * The `localState` the last write submitted (`null` for a delete), kept
+     * until the next snapshot consumes it. The listener asks for metadata
+     * changes, so Firestore reports every write to this document with a
+     * snapshot before the write settles: its data, or a `hasPendingWrites`
+     * change when the data stays the same. A failed write keeps the payload:
+     * Firestore reports its rollback with a snapshot too. While it is set,
+     * `syncState` may not show the write yet.
+     */
     inflightLocalState: T | null | undefined
     /**
      * The payload of the last write the server durably accepted (set the
@@ -188,7 +196,6 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         localState: undefined,
         isLoading: true,
         error: undefined,
-        waitingForUpdate: false,
         inflightLocalState: undefined,
         committedWrite: undefined,
         isSetOperation: false,
@@ -202,6 +209,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     let minLoadTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeElapsed = false
     let loaded = false
+    // Set by a listener error that is not retried. No snapshot can then
+    // report a write, so sync() keeps no edit for one.
+    let listenerFailed = false
     // Cached handle — returns the same reference until notify() invalidates
     // it. Lets useSyncExternalStore consumers rely on handle identity.
     let cachedHandle: DocumentHandle<TData> | null = null
@@ -468,14 +478,11 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // handleMissingDocument. Undo was already pushed at mutation time.
         if (state.localState === null) {
             state.inflightLocalState = null
-            state.waitingForUpdate = true
 
             try {
                 await deleteDoc(docRef)
             } catch (error) {
                 console.error('Sync failed:', error)
-                state.waitingForUpdate = false
-                state.inflightLocalState = undefined
                 state.error = error as Error
                 store.reportError(error as Error, {
                     type: 'document',
@@ -491,6 +498,17 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // the path that an undo-of-pending-local takes: the inverse update
         // brings localState back to syncState, and we exit without a write.
         if (state.syncState && isDeepEqual(state.localState, state.syncState)) {
+            // A write the listener has not reported yet can still move the
+            // server off syncState. Keep an edit that differs from it: the
+            // write's snapshot rebases the edit against its payload, and the
+            // edit is then written or absorbed.
+            if (
+                !listenerFailed &&
+                state.inflightLocalState !== undefined &&
+                !isDeepEqual(state.localState, state.inflightLocalState)
+            ) {
+                return
+            }
             state.localState = undefined
             state.inflightLocalState = undefined
             notify()
@@ -523,8 +541,6 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // serverTimestamp churn / increment double-apply. Mirrors collection.ts.
         const committing = deepClone(state.localState)
         state.inflightLocalState = committing
-
-        state.waitingForUpdate = true
 
         try {
             if (useSetDoc) {
@@ -559,8 +575,6 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             state.committedWrite = committing
         } catch (error) {
             console.error('Sync failed:', error)
-            state.waitingForUpdate = false
-            state.inflightLocalState = undefined
             // Surface to React: handle.error reflects the failure and the
             // listener will keep state.localState so consumers can retry by
             // calling sync() or by issuing another update. Autosave is not
@@ -595,11 +609,10 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // The rebase below runs on EVERY snapshot, using `prevSync` as the
         // baseline, regardless of whether one of our own writes happened to be
         // in flight. This is the fix for the collaborator-clobber class of bugs
-        // — previously the rebase only ran inside the `waitingForUpdate`
-        // window, so a snapshot from another client left `localState` sitting
-        // on a stale base.
+        // — previously the rebase only ran while a write was in flight, so a
+        // snapshot from another client left `localState` sitting on a stale
+        // base.
         const inflight = state.inflightLocalState
-        state.waitingForUpdate = false
         state.inflightLocalState = undefined
         // Capture and consume the last committed write before the rebase: a
         // FieldValue sentinel present in this payload has landed on the server,
@@ -655,8 +668,15 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
 
         // If local edits exist and aren't currently being synced, schedule an
         // autosave. Covers the case where set() ran before the first snapshot
-        // arrived and the initial sync attempt bailed early.
-        if (state.localState !== undefined) {
+        // arrived and the initial sync attempt bailed early. A snapshot that
+        // changes only metadata (`hasPendingWrites`, `fromCache`) brings no
+        // server change to save. It must not restart autosave, or a value that
+        // never compares equal to what Firestore stores (a `Date` for a
+        // `Timestamp`) would be written again after every write.
+        if (
+            state.localState !== undefined &&
+            !valuesEqualForNoOp(prevSync, snapshotData)
+        ) {
             scheduleAutosave()
         }
 
@@ -690,9 +710,18 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             }
         }
 
-        if (state.waitingForUpdate) {
-            state.waitingForUpdate = false
-            state.inflightLocalState = undefined
+        // This snapshot consumes the payload of the write in flight (it may
+        // report our own delete). An edit the payload does not carry was made
+        // or kept by sync() after that write, such as an undo of the delete,
+        // so it still needs a write.
+        const inflight = state.inflightLocalState
+        state.inflightLocalState = undefined
+        if (
+            inflight !== undefined &&
+            state.localState !== undefined &&
+            !isDeepEqual(state.localState, inflight)
+        ) {
+            scheduleAutosave()
         }
         if (minLoadTimeElapsed) {
             state.isLoading = false
@@ -714,6 +743,17 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             // has reported a terminal error, so loading is done.
             state.isLoading = false
             loaded = true
+            // No snapshot will report a write now, so syncState is final.
+            // Drop an edit equal to it, as sync() now does: sync() may have
+            // kept it for the snapshot of the write in flight.
+            listenerFailed = true
+            state.inflightLocalState = undefined
+            if (
+                state.syncState &&
+                isDeepEqual(state.localState, state.syncState)
+            ) {
+                state.localState = undefined
+            }
             store.reportError(error, {
                 type: 'document',
                 path: `${collectionPath}/${documentId}`,
@@ -730,9 +770,14 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
 
         loaded = false
         minLoadTimeElapsed = false
+        listenerFailed = false
 
+        // Metadata changes make Firestore report every write to this
+        // document, even one that leaves the data unchanged, so a snapshot
+        // always consumes inflightLocalState.
         unsubscribeListener = onSnapshot(
             docRef,
+            { includeMetadataChanges: true },
             (snapshot) => {
                 if (snapshot.exists()) {
                     handleSnapshot(snapshot.data())

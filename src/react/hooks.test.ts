@@ -112,7 +112,11 @@ describe('useCollection queryConstraints identity', () => {
         store = createStore({ firestore })
         listeners = []
         onSnapshotMock.mockImplementation(
-            (_query: unknown, onNext: (snapshot: MockSnapshot) => void) => {
+            (
+                _query: unknown,
+                _options: unknown,
+                onNext: (snapshot: MockSnapshot) => void
+            ) => {
                 const unsubscribe = vi.fn()
                 listeners.push({ deliver: onNext, unsubscribe })
                 return unsubscribe
@@ -367,7 +371,11 @@ describe('shared collection subscriptions', () => {
         listeners = []
         handles = {}
         onSnapshotMock.mockImplementation(
-            (_query: unknown, onNext: (snapshot: MockSnapshot) => void) => {
+            (
+                _query: unknown,
+                _options: unknown,
+                onNext: (snapshot: MockSnapshot) => void
+            ) => {
                 const unsubscribe = vi.fn()
                 listeners.push({ deliver: onNext, unsubscribe })
                 return unsubscribe
@@ -742,7 +750,11 @@ describe('hook methods resolve the live subscription at call time', () => {
         store = createStore({ firestore, autosave: 0 })
         listeners = []
         onSnapshotMock.mockImplementation(
-            (_ref: unknown, onNext: (snapshot: unknown) => void) => {
+            (
+                _ref: unknown,
+                _options: unknown,
+                onNext: (snapshot: unknown) => void
+            ) => {
                 const unsubscribe = vi.fn()
                 listeners.push({ deliver: onNext, unsubscribe })
                 return unsubscribe
