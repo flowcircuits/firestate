@@ -136,6 +136,16 @@ const certainlyChanges = (
             !isDelegating(value) &&
             Object.keys(value).length > 0
         ) {
+            // Field paths beneath a stored Firestore value or array address
+            // data its JavaScript form may not show (a vector is stored as a
+            // map with a value field, for one).
+            if (
+                stored !== null &&
+                typeof stored === 'object' &&
+                !isMap(stored)
+            ) {
+                return false
+            }
             return certainlyChanges(value, stored)
         }
         return storesDifferently(value, stored)

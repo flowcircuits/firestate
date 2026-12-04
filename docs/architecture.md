@@ -354,12 +354,13 @@ array is `null`. Any other Firestore value (a GeoPoint, Bytes, a reference, a
 vector) counts only as a change of type, because its JavaScript comparison may
 not show what it writes. A value the SDK may convert or that the check cannot
 read (a compat wrapper, an array subclass or an array with its own iterator, a
-time with fractional parts, a `Date` out of range) never counts. A FieldValue
-transform (for example `arrayUnion` of a present element) never counts, and for
-a collection query with constraints neither does a created document (it may
-never enter the query). `sync()` judges this once, from the write's own diff,
-when it sends the write: the clone it keeps for the rebase turns some values,
-such as a `Date`, into maps.
+time with fractional parts, a `Date` out of range, a field path beneath a stored
+Firestore value or array) never counts. A FieldValue transform (for example
+`arrayUnion` of a present element) never counts, and for a collection query with
+constraints neither does a created document (it may never enter the query).
+`sync()` judges this once, from the write's own diff, when it sends the write:
+the clone it keeps for the rebase turns some values, such as a `Date`, into
+maps.
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the

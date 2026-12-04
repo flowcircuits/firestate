@@ -52,6 +52,10 @@ describe('diffCertainlyChangesData', () => {
         ['deleteField() of a nested field', { X: { f: deleteField() } }],
         ['a removed collection document', { X: deleteField() }],
         ['a plain value beside a transform', { f: 'B', n: increment(1) }],
+        [
+            'a plain value beside a patch inside a vector',
+            { f: 'B', v: { value: [1] } },
+        ],
     ])('counts %s', (_, diff) => {
         expect(diffCertainlyChangesData(diff, baseline)).toBe(true)
     })
@@ -121,6 +125,8 @@ describe('diffCertainlyChangesData', () => {
             'deleteField() inside a Firestore value',
             { v: { _values: deleteField() } },
         ],
+        ['a patch inside a stored vector', { v: { value: [1] } }],
+        ['a patch inside a stored array', { tags: { 0: 'B' } }],
         ['an empty diff', {}],
     ])('does not count %s', (_, diff) => {
         expect(diffCertainlyChangesData(diff, baseline)).toBe(false)
