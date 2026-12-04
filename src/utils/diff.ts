@@ -1,5 +1,7 @@
 import {
     deleteField,
+    DocumentReference,
+    refEqual,
     FieldPath,
     serverTimestamp,
     Timestamp,
@@ -625,6 +627,18 @@ export const applyDiff = <T extends FirestoreObject>(
 export const replaceEqualDeep = <T>(prev: unknown, next: T): T => {
     if (Object.is(prev, next)) return next
 
+    // The modular SDK decodes reference fields afresh on each snapshot.
+    // Share ordinary references by SDK identity, without replacing an
+    // application's decorated reference with an undecorated one.
+    if (
+        prev instanceof DocumentReference &&
+        next instanceof DocumentReference &&
+        !isFirestoreOpaque(prev) &&
+        !isFirestoreOpaque(next) &&
+        refEqual(prev, next)
+    )
+        return prev as T
+
     if (isFirestoreOpaque(prev) && isFirestoreOpaque(next)) {
         return (opaqueEqual(prev, next) ? prev : next) as T
     }
@@ -633,7 +647,8 @@ export const replaceEqualDeep = <T>(prev: unknown, next: T): T => {
         let equal = prev.length === next.length
         const result = next.map((item, index) => {
             const shared = replaceEqualDeep(prev[index], item)
-            if (index >= prev.length || shared !== prev[index]) equal = false
+            if (index >= prev.length || !Object.is(shared, prev[index]))
+                equal = false
             return shared
         })
         return (equal ? prev : result) as T
@@ -646,7 +661,7 @@ export const replaceEqualDeep = <T>(prev: unknown, next: T): T => {
         const result: Record<string, unknown> = {}
         for (const key of keys) {
             const shared = replaceEqualDeep(prev[key], nextRecord[key])
-            if (!(key in prev) || shared !== prev[key]) equal = false
+            if (!(key in prev) || !Object.is(shared, prev[key])) equal = false
             result[key] = shared
         }
         return (equal ? prev : result) as T

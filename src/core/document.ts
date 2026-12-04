@@ -7,6 +7,7 @@ import {
     deleteDoc,
     DocumentReference,
     type FieldPath,
+    type SnapshotMetadata,
     WithFieldValue,
 } from 'firebase/firestore'
 import type {
@@ -85,13 +86,10 @@ interface DocumentInternalState<T extends FirestoreObject> {
     isLoading: boolean
     error: Error | undefined
     /**
-     * The `localState` the last write submitted (`null` for a delete), kept
-     * until the next snapshot consumes it. The listener asks for metadata
-     * changes, so Firestore reports every write to this document with a
-     * snapshot before the write settles: its data, or a `hasPendingWrites`
-     * change when the data stays the same. A failed write keeps the payload:
-     * Firestore reports its rollback with a snapshot too. While it is set,
-     * `syncState` may not show the write yet.
+     * Immutable local edit submitted to the SDK (null for a delete). Its
+     * identity distinguishes an unchanged set from a later edit. Kept for
+     * the listener rebase, including a submitted write's rollback; an older
+     * metadata-only acknowledgement does not consume it.
      */
     inflightLocalState: T | null | undefined
     /**
@@ -208,6 +206,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     let retryTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeElapsed = false
+    let lastMetadata: SnapshotMetadata | undefined
     let loaded = false
     // Set by a listener error that is not retried. No snapshot can then
     // report a write, so sync() keeps no edit for one.
@@ -474,13 +473,22 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             return
         }
 
+        const previousError = state.error
+        const clearRetryError = () => {
+            if (previousError && state.error === previousError && !listenerFailed) {
+                state.error = undefined
+                notify()
+            }
+        }
+
         // Pending delete — issue deleteDoc and let the listener confirm via
         // handleMissingDocument. Undo was already pushed at mutation time.
         if (state.localState === null) {
-            state.inflightLocalState = null
-
             try {
-                await deleteDoc(docRef)
+                const write = deleteDoc(docRef)
+                state.inflightLocalState = null
+                await write
+                clearRetryError()
             } catch (error) {
                 console.error('Sync failed:', error)
                 state.error = error as Error
@@ -531,22 +539,16 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             ? computeDiff(state.syncState, state.localState)
             : undefined
 
-        // Snapshot exactly what we're committing so the next snapshot's rebase
-        // can recognize committed FieldValue sentinels and drop them. Captured
-        // in a local const before the await — NOT read back from shared state —
-        // because Firestore fires a local-cache echo snapshot (hasPendingWrites:
-        // true) before this write acks, and handleSnapshot clears
-        // state.inflightLocalState. Reading it back at line `committedWrite = …`
-        // would then capture `undefined`, losing the sentinel record and making
-        // serverTimestamp churn / increment double-apply. Mirrors collection.ts.
+        // Acknowledge the sentinels in this payload, not those in a later
+        // edit (the listener and local edits can both run before the await).
         const committing = deepClone(state.localState)
-        state.inflightLocalState = committing
 
         try {
+            let write: Promise<void>
             if (useSetDoc) {
                 // Full set / creation — use setDoc to create or completely
                 // replace the document.
-                await setDoc(docRef, state.localState as TData)
+                write = setDoc(docRef, state.localState as TData)
             } else {
                 // Partial update — use updateDoc with the variadic FieldPath
                 // form (not a flattened dotted-key object) so that a "." inside
@@ -557,22 +559,22 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 const args = diffToFieldPathArgs(
                     diff as Record<string, unknown>
                 )
-                if (args.length) {
-                    await updateDoc(
-                        docRef,
-                        ...(args as [
-                            string | FieldPath,
-                            unknown,
-                            ...unknown[]
-                        ])
-                    )
-                }
+                if (!args.length) return
+                write = updateDoc(
+                    docRef,
+                    ...(args as [string | FieldPath, unknown, ...unknown[]])
+                )
             }
+            // Argument validation can throw synchronously. Only install a
+            // payload once the SDK actually accepted the write for submission.
+            state.inflightLocalState = state.localState
+            await write
             // The server durably accepted this payload. Record it so the next
             // snapshot's rebase can recognize committed FieldValue sentinels
             // (serverTimestamp, increment, …) and drop them instead of
             // re-deriving and re-writing them forever.
             state.committedWrite = committing
+            clearRetryError()
         } catch (error) {
             console.error('Sync failed:', error)
             // Surface to React: handle.error reflects the failure and the
@@ -590,21 +592,24 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
     }
 
-    const handleSnapshot = (snapshotData: TData) => {
+    const handleSnapshot = (snapshotData: TData, confirmsOrChangesSource: boolean) => {
         // `prevSync` is the BASELINE: the server snapshot our pending local
         // edits are measured against. We advance it to `newSyncData` below,
         // after using it to re-derive the user's own edits.
         const prevSync = state.syncState
         const currentLocal = state.localState
-        // Every snapshot delivers new objects. Reuse each nested object that
-        // is equal to the current view, so unchanged fields keep their identity.
-        const newSyncData = replaceEqualDeep(
-            currentLocal ?? prevSync,
-            snapshotData
-        )
+        const shared = replaceEqualDeep(prevSync, snapshotData)
+        const dataChanged = shared !== prevSync
+        // Dropping hasPendingWrites confirms a previously reported write.
+        // If a newer payload is waiting, neither it nor its undo belongs
+        // to this metadata-only acknowledgement.
+        if (!dataChanged && confirmsOrChangesSource && state.inflightLocalState !== undefined) return
+
+        const newSyncData = dataChanged && currentLocal
+            ? replaceEqualDeep(currentLocal, shared)
+            : shared
         state.syncState = newSyncData
-        // A successful snapshot supersedes any previous read or write error.
-        state.error = undefined
+        if (dataChanged || !loaded) state.error = undefined
 
         // The rebase below runs on EVERY snapshot, using `prevSync` as the
         // baseline, regardless of whether one of our own writes happened to be
@@ -673,10 +678,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // server change to save. It must not restart autosave, or a value that
         // never compares equal to what Firestore stores (a `Date` for a
         // `Timestamp`) would be written again after every write.
-        if (
-            state.localState !== undefined &&
-            !valuesEqualForNoOp(prevSync, snapshotData)
-        ) {
+        if (state.localState !== undefined && dataChanged) {
             scheduleAutosave()
         }
 
@@ -689,7 +691,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     const handleMissingDocument = () => {
         const wasExisting = state.syncState !== undefined
         state.syncState = undefined
-        state.error = undefined
+        if (wasExisting || !loaded) state.error = undefined
         // Drop any committed-write record: it described a now-deleted doc and
         // must not be matched against a future recreation snapshot.
         state.committedWrite = undefined
@@ -719,7 +721,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         if (
             inflight !== undefined &&
             state.localState !== undefined &&
-            !isDeepEqual(state.localState, inflight)
+            state.localState !== inflight
         ) {
             scheduleAutosave()
         }
@@ -768,20 +770,31 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             return
         }
 
+        lastMetadata = undefined
         loaded = false
         minLoadTimeElapsed = false
         listenerFailed = false
 
-        // Metadata changes make Firestore report every write to this
-        // document, even one that leaves the data unchanged, so a snapshot
-        // always consumes inflightLocalState.
+        // Include pending-write transitions even when the data is unchanged.
         unsubscribeListener = onSnapshot(
             docRef,
             { includeMetadataChanges: true },
             (snapshot) => {
+                const meta = snapshot.metadata
+                if (!snapshot.exists() && meta.fromCache) return
+                const prev = lastMetadata
+                lastMetadata = meta
+                const confirmsOrChangesSource = !!prev && (
+                    (prev.hasPendingWrites && !meta.hasPendingWrites) ||
+                    (prev.hasPendingWrites === meta.hasPendingWrites &&
+                        prev.fromCache !== meta.fromCache)
+                )
                 if (snapshot.exists()) {
-                    handleSnapshot(snapshot.data())
-                } else if (!snapshot.metadata.fromCache) {
+                    handleSnapshot(snapshot.data(), confirmsOrChangesSource)
+                } else if (
+                    !confirmsOrChangesSource || state.syncState !== undefined ||
+                    state.inflightLocalState === undefined
+                ) {
                     handleMissingDocument()
                 }
             },

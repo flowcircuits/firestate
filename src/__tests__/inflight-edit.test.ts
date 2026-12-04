@@ -27,6 +27,10 @@ import {
     increment,
     limit,
     onSnapshot,
+    onSnapshotsInSync,
+    updateDoc,
+    writeBatch,
+    type WriteBatch,
     orderBy,
     type DocumentReference,
     type QueryConstraint,
@@ -38,7 +42,7 @@ import type {
     DocumentHandle,
     UpdateOptions,
 } from '../types'
-import { createHarness, type Harness } from './test-harness'
+import { createHarness, firestoreError, type Harness } from './test-harness'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
 import { defineCollection, defineDocument } from '../registry/schema'
@@ -258,6 +262,106 @@ describe.each(['document', 'collection'] as const)(
                 expect(h.commitCount()).toBe(2)
             }
         )
+
+        it.each(kind === 'collection' ? [false, true] : [false])(
+            'preserves a newer unsynced undo across an older ack (another doc pending: %s)',
+            async (anotherPending) => {
+                const {
+                    sub,
+                    snapshot: single,
+                    update,
+                    data,
+                    expectWrite,
+                } = setup(kind)
+                const a = { f: 'A', remote: 0 }
+                const b = { ...a, f: 'B' }
+                const c = { ...a, f: 'C' }
+                const snapshot = (value: Data, pending = false) => {
+                    if (!anotherPending) return single(value, pending)
+                    h.fireCollectionSnapshotPerDoc({
+                        X: { data: value, meta: { hasPendingWrites: pending } },
+                        Y: { data: a, meta: { hasPendingWrites: true } },
+                    })
+                }
+                snapshot(a)
+                update('B')
+                const first = sub.sync()
+                snapshot(b, true)
+                h.resolveNextCommit()
+                await first
+
+                update('C')
+                const second = sub.sync()
+                update('B') // Do not sync the undo.
+                snapshot(b) // Confirms B, not C.
+                snapshot(c, true)
+                h.resolveNextCommit()
+                await second
+                snapshot(c)
+                expect(data().f).toBe('B')
+                expect(sub.getState().isSynced).toBe(false)
+
+                const flush = sub.sync()
+                expectWrite('B')
+                snapshot(b, true)
+                h.resolveNextCommit()
+                await flush
+                snapshot(b)
+                expect(sub.getState().isSynced).toBe(true)
+            }
+        )
+
+        it('does not wait for rollback after local argument validation throws', async () => {
+            const { sub, snapshot, edit, update, data } = setup(kind)
+            snapshot({ f: 'A', remote: 0 })
+            const invalid = () => {
+                throw firestoreError('invalid-argument')
+            }
+            if (kind === 'document') {
+                vi.mocked(updateDoc).mockImplementationOnce(invalid)
+            } else {
+                vi.mocked(writeBatch).mockReturnValueOnce({
+                    update: invalid,
+                } as unknown as WriteBatch)
+            }
+            edit({ f: [['invalid']] as unknown as string })
+            await sub.sync()
+            expect(sub.getState().error).toMatchObject({
+                code: 'invalid-argument',
+            })
+            update('A')
+            await sub.sync()
+            expect(sub.getState().isSynced).toBe(true)
+            snapshot({ f: 'remote', remote: 0 })
+            expect(data().f).toBe('remote')
+            await sub.sync()
+            expect(h.commitCount()).toBe(0)
+        })
+
+        it('keeps the write error when a denied no-op transform loses its pending flag', async () => {
+            const { sub, snapshot, edit } = setup(kind)
+            const stored = { f: 'A', remote: 0, tags: ['A'] }
+            snapshot(stored)
+            edit({ tags: arrayUnion('A') })
+            const write = sub.sync()
+            snapshot(stored, true)
+            h.rejectNextCommit('permission-denied')
+            await write
+            snapshot(stored)
+            expect(sub.getState().error).toMatchObject({
+                code: 'permission-denied',
+            })
+            expect(sub.getState().isSynced).toBe(false)
+            expect(h.commitCount()).toBe(1)
+
+            const retry = sub.sync()
+            snapshot(stored, true)
+            h.resolveNextCommit()
+            await retry
+            snapshot(stored)
+            expect(sub.getState().error).toBeUndefined()
+            expect(sub.getState().isSynced).toBe(true)
+        })
 
         it('settles the kept edit with the rollback snapshot when the write fails before its echo', async () => {
             const { sub, snapshot, update, data } = setup(kind)
@@ -748,6 +852,33 @@ describe.each([
     }
 )
 
+it('settles removal of an acknowledged out-of-view add without another query snapshot', async () => {
+    const sub = createCollectionSubscription({
+        store,
+        definition: itemsDef,
+        queryConstraints: [orderBy('remote'), limit(1)],
+    })
+    stop = sub.stop
+    sub.load()
+    h.fireCollectionSnapshot({ X: { f: 'A', remote: 0 } })
+    const handle = sub.getHandle() as CollectionHandle<Data>
+    handle.add('Y', { f: 'B', remote: 1 })
+    const add = sub.sync()
+    h.resolveNextCommit()
+    await add
+    handle.remove('Y')
+    await sub.sync()
+    // Firestore's initial event for the one-shot listener: all affected
+    // query callbacks have run. This query got none.
+    const barrier = vi.mocked(onSnapshotsInSync).mock.lastCall?.[1]
+    assert(typeof barrier === 'function')
+    barrier()
+    expect(sub.getState().isSynced).toBe(true)
+    expect(sub.getState().data).toEqual({ X: { f: 'A', remote: 0, id: 'X' } })
+    await sub.sync()
+    expect(h.commitCount()).toBe(1)
+})
+
 describe('collection no-op batches when the older one fails', () => {
     it.each(['before', 'after'])(
         'sends a later edit without the undone transform (revert synced %s the second snapshot)',
@@ -997,23 +1128,26 @@ describe('document fresh undo after sync() held an earlier one', () => {
 })
 
 describe('document set rejected after a missing snapshot', () => {
-    it('is not sent again by autosave', async () => {
-        useAutosave()
-        const { sub, snapshot } = setup('document')
+    it.each([0, NaN])(
+        'is not sent again by autosave (submitted value: %s)',
+        async (remote) => {
+            useAutosave()
+            const { sub, snapshot } = setup('document')
 
-        snapshot({ f: 'A', remote: 0 })
-        ;(sub.getHandle() as DocumentHandle<Data>).set({ f: 'B', remote: 0 })
-        await vi.advanceTimersByTimeAsync(1000)
-        expect(h.pendingCommits()[0]?.kind).toBe('set')
+            snapshot({ f: 'A', remote: 0 })
+            ;(sub.getHandle() as DocumentHandle<Data>).set({ f: 'B', remote })
+            await vi.advanceTimersByTimeAsync(1000)
+            expect(h.pendingCommits()[0]?.kind).toBe('set')
 
-        // The set is already sent, so this snapshot must not schedule it
-        // again; after the rejection, only an edit or sync() retries it.
-        h.fireDocConfirmed(null)
-        h.rejectNextCommit('permission-denied')
-        await vi.advanceTimersByTimeAsync(1000)
-        expect(sub.getState().error).toBeDefined()
-        expect(h.commitCount()).toBe(1)
-    })
+            // The set is already sent, so this snapshot must not schedule it
+            // again; after the rejection, only an edit or sync() retries it.
+            h.fireDocConfirmed(null)
+            h.rejectNextCommit('permission-denied')
+            await vi.advanceTimersByTimeAsync(1000)
+            expect(sub.getState().error).toBeDefined()
+            expect(h.commitCount()).toBe(1)
+        }
+    )
 })
 
 describe('document set held for an update echo, then deleted remotely', () => {
@@ -1223,7 +1357,7 @@ describe.each(['document', 'collection'] as const)(
 describe.each(['document', 'collection'] as const)(
     '%s reference written again with an isEqual method',
     (kind) => {
-        it.each(['after', 'before'])(
+        it.each(['after', 'before', 'before echo and ack'])(
             'restores cleanly and shows a later remote reference (restore synced %s the write snapshot)',
             async (order) => {
                 const { sub, snapshot, edit, data } = setup(kind)
@@ -1242,21 +1376,30 @@ describe.each(['document', 'collection'] as const)(
                 const first = sub.sync()
                 await h.flushMicrotasks()
                 const reportWrite = () =>
-                    snapshot({ f: 'A', remote: 0, ref: stored }, true)
+                    snapshot(
+                        { f: 'A', remote: 0, ref: realDoc(db, 'targets/one') },
+                        true
+                    )
                 if (order === 'after') reportWrite()
-                h.resolveNextCommit()
-                await first
+                if (order !== 'before echo and ack') {
+                    h.resolveNextCommit()
+                    await first
+                }
 
                 edit({ ref: stored })
                 await sub.sync()
-                if (order === 'before') {
+                if (order !== 'after') {
                     expect(sub.getState().isSynced).toBe(false)
                     reportWrite()
                 }
+                if (order === 'before echo and ack') {
+                    h.resolveNextCommit()
+                    await first
+                }
                 expect(sub.getState().isSynced).toBe(true)
 
+                snapshot({ f: 'A', remote: 0, ref: realDoc(db, 'targets/one') })
                 snapshot({ f: 'A', remote: 0, ref: realDoc(db, 'targets/two') })
-                await sub.sync()
                 expect(data().ref?.path).toBe('targets/two')
                 expect(sub.getState().isSynced).toBe(true)
                 expect(h.commitCount()).toBe(1)

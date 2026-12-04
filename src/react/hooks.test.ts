@@ -91,7 +91,8 @@ try {
 firestore = getFirestore(app)
 
 type MockSnapshot = {
-    docs: Array<{ id: string; data: () => Record<string, unknown> }>
+    metadata: { hasPendingWrites: boolean }
+    docs: Array<{ id: string; metadata: { hasPendingWrites: boolean }; data: () => Record<string, unknown> }>
 }
 
 describe('useCollection queryConstraints identity', () => {
@@ -165,7 +166,8 @@ describe('useCollection queryConstraints identity', () => {
     ]
 
     const snapshot: MockSnapshot = {
-        docs: [{ id: 'ws1', data: () => ({ name: 'Station 1' }) }],
+        metadata: { hasPendingWrites: false },
+        docs: [{ id: 'ws1', metadata: { hasPendingWrites: false }, data: () => ({ name: 'Station 1' }) }],
     }
 
     /** Mount, deliver the first snapshot, and settle minLoadTime. */
@@ -432,7 +434,8 @@ describe('shared collection subscriptions', () => {
     ]
 
     const snapshot: MockSnapshot = {
-        docs: [{ id: 'ws1', data: () => ({ name: 'Station 1' }) }],
+        metadata: { hasPendingWrites: false },
+        docs: [{ id: 'ws1', metadata: { hasPendingWrites: false }, data: () => ({ name: 'Station 1' }) }],
     }
 
     it('shares one listener across semantically-equal queries (fresh arrays)', () => {
@@ -833,8 +836,10 @@ describe('hook methods resolve the live subscription at call time', () => {
     }
 
     const colSnap = (docs: Record<string, Zone>) => ({
+        metadata: { hasPendingWrites: false },
         docs: Object.entries(docs).map(([id, data]) => ({
             id,
+            metadata: { hasPendingWrites: false },
             data: () => data,
         })),
     })

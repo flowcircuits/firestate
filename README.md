@@ -324,7 +324,8 @@ An edit back to the last snapshot value, such as an undo inside the autosave
 window, costs no write. If Firestore has not yet reported a write that is in
 flight, that edit stays unsaved (`isSynced: false`) until the write's snapshot
 arrives, because the write can still change the server. It is then written, or
-dropped if the write changed nothing.
+dropped if the write changed nothing. For a collection write outside the query,
+an undo back to the query snapshot can settle without another query change.
 
 State is structurally shared. An edit copies only the objects on the changed
 path, and a snapshot reuses every document and nested object whose value did

@@ -316,15 +316,14 @@ returns a field to its previous snapshot value (`A → write B → edit A`). The
 echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
 
-The listeners ask for metadata changes (`includeMetadataChanges: true`). Then
-Firestore reports every write to a watched document with a snapshot before the
-write settles: the written data with `hasPendingWrites`, or only the
-`hasPendingWrites` change when the write leaves the data as it is (for example
-`arrayUnion` of a present element, or a `Date` for the stored `Timestamp`). A
-rejected write gets a rollback snapshot. So the captured payload
-(`inflightLocalState`) means one thing: the listener has not yet reported the
-last write. The next snapshot consumes it. A failed write keeps it for the
-rollback snapshot, and a listener error that is not retried clears it.
+The listeners request `includeMetadataChanges` to see pending-write
+transitions, even when a write changes no data. Firestate installs a payload
+only after the SDK accepts the mutation for submission: argument validation
+can throw before there is a write to observe. A submitted write that fails
+keeps its payload for rollback. A snapshot that merely confirms an older
+write or switches cache source does not consume a newer submission or rebase
+its undo. Collections inspect pending flags per document: the query's
+aggregate flag can stay true when just one document is acknowledged.
 
 `sync()` drops a `localState` equal to `syncState` without a write, so an undo
 inside the autosave window costs nothing. While the payload is set, `syncState`
@@ -337,13 +336,17 @@ payload schedules autosave for an edit the payload does not carry, such as an
 undo of an in-flight delete. Nothing predicts whether a write will change data;
 Firestore reports it either way.
 
-A snapshot that changes only metadata does not restart autosave. Otherwise a
+A snapshot that changes only metadata neither clears a write error nor restarts autosave. Otherwise a
 value that never compares equal to what Firestore stores (a `Date` for a
 `Timestamp`) would be written again after each of its own snapshots.
 
 A collection listener sees only documents in its query. A write to a document
-outside it (an add past a `limit`, or an id with a slash) gets no snapshot, so
-an edit kept for it stays unsaved until the next snapshot of the query.
+outside it (an add past a `limit`, or an id with a slash) may get no query
+snapshot. If a batch is acknowledged before its payload was consumed, a
+one-shot `onSnapshotsInSync` listener lets already queued callbacks run first.
+If the payload is still current at that boundary, it can no longer move the
+query baseline: release it and settle any local edit equal to that baseline.
+This does not delete a document outside the query.
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the
