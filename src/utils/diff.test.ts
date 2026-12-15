@@ -766,7 +766,7 @@ describe('diff utilities', () => {
                     name: 'x',
                     updatedAt: serverTimestamp(),
                 })
-                expect([...paths]).toEqual(['updatedAt'])
+                expect([...paths]).toEqual([JSON.stringify(['updatedAt'])])
             })
 
             it('finds sentinels nested in plain objects', () => {
@@ -774,7 +774,7 @@ describe('diff utilities', () => {
                     name: 'x',
                     meta: { updatedAt: serverTimestamp(), revision: 5 },
                 })
-                expect([...paths]).toEqual(['meta.updatedAt'])
+                expect([...paths]).toEqual([JSON.stringify(['meta', 'updatedAt'])])
             })
 
             it('ignores non-serverTimestamp sentinels and value types', () => {
@@ -794,6 +794,55 @@ describe('diff utilities', () => {
             })
         })
 
+        it('keeps colliding dotted and nested paths independent through overwrite and ack', () => {
+            const sentinel = serverTimestamp()
+            const local = {
+                'a.b': sentinel,
+                a: { b: sentinel },
+                m: { 'a.b': sentinel },
+                'm.a': { b: sentinel },
+            }
+            const overrides = new Map<string, unknown>()
+            let tick = 1000
+            const now = () => Timestamp.fromMillis(tick++)
+            reconcileDisplayOverrides(local, overrides, now)
+            expect(overrides.size).toBe(4)
+            const displayed = applyOverridesAtPaths(local, overrides)
+            expect(displayed['a.b']).toEqual(Timestamp.fromMillis(1000))
+            expect(displayed.a.b).toEqual(Timestamp.fromMillis(1001))
+            expect(displayed.m['a.b']).toEqual(Timestamp.fromMillis(1002))
+            expect(displayed['m.a'].b).toEqual(Timestamp.fromMillis(1003))
+            expect(local['a.b']).toBe(sentinel)
+            expect(local.a.b).toBe(sentinel)
+
+            const overwritten = { ...local, 'a.b': 'explicit' }
+            reconcileDisplayOverrides(overwritten, overrides, now)
+            expect(overrides.size).toBe(3)
+            const next = applyOverridesAtPaths(overwritten, overrides)
+            expect(next['a.b']).toBe('explicit')
+            expect(next.a.b).toBe(displayed.a.b)
+            expect(next.m['a.b']).toBe(displayed.m['a.b'])
+            expect(next['m.a'].b).toBe(displayed['m.a'].b)
+
+            reconcileDisplayOverrides(undefined, overrides, now)
+            expect(overrides.size).toBe(0)
+            reconcileDisplayOverrides(local, overrides, now)
+            expect(applyOverridesAtPaths(local, overrides)['a.b']).toEqual(
+                Timestamp.fromMillis(1004)
+            )
+        })
+
+        it('round-trips empty segments, dots, quotes, and backslashes', () => {
+            const key = 'a."b\\c'
+            const local = { '': { [key]: serverTimestamp() } }
+            const overrides = new Map<string, unknown>()
+            const ts = Timestamp.fromMillis(1000)
+            reconcileDisplayOverrides(local, overrides, () => ts)
+            expect(applyOverridesAtPaths(local, overrides)).toEqual({
+                '': { [key]: ts },
+            })
+        })
+
         describe('reconcileDisplayOverrides', () => {
             it('captures a frozen Timestamp on first sighting', () => {
                 const overrides = new Map<string, unknown>()
@@ -805,7 +854,9 @@ describe('diff utilities', () => {
                     overrides,
                     now
                 )
-                expect(overrides.get('updatedAt')).toEqual(Timestamp.fromMillis(1000))
+                expect(overrides.get(JSON.stringify(['updatedAt']))).toEqual(
+                    Timestamp.fromMillis(1000)
+                )
             })
 
             it('does not advance the captured value on subsequent reconciles', () => {
@@ -821,7 +872,9 @@ describe('diff utilities', () => {
                 reconcileDisplayOverrides(localState, overrides, now)
                 reconcileDisplayOverrides(localState, overrides, now)
 
-                expect(overrides.get('updatedAt')).toEqual(Timestamp.fromMillis(1000))
+                expect(overrides.get(JSON.stringify(['updatedAt']))).toEqual(
+                    Timestamp.fromMillis(1000)
+                )
             })
 
             it('drops overrides for paths whose sentinel was overwritten', () => {
@@ -834,7 +887,7 @@ describe('diff utilities', () => {
                     overrides,
                     now
                 )
-                expect(overrides.has('updatedAt')).toBe(true)
+                expect(overrides.has(JSON.stringify(['updatedAt']))).toBe(true)
 
                 // User overwrites with an explicit value.
                 reconcileDisplayOverrides(
@@ -842,7 +895,7 @@ describe('diff utilities', () => {
                     overrides,
                     now
                 )
-                expect(overrides.has('updatedAt')).toBe(false)
+                expect(overrides.has(JSON.stringify(['updatedAt']))).toBe(false)
             })
 
             it('clears every override when localState becomes empty (snapshot ack)', () => {
@@ -872,7 +925,9 @@ describe('diff utilities', () => {
 
             it('substitutes a top-level override', () => {
                 const ts = Timestamp.fromMillis(5000)
-                const overrides = new Map<string, unknown>([['updatedAt', ts]])
+                const overrides = new Map<string, unknown>([
+                    [JSON.stringify(['updatedAt']), ts],
+                ])
                 const result = applyOverridesAtPaths(
                     { name: 'x', updatedAt: serverTimestamp() },
                     overrides
@@ -884,7 +939,9 @@ describe('diff utilities', () => {
 
             it('substitutes a nested override without clobbering siblings', () => {
                 const ts = Timestamp.fromMillis(5000)
-                const overrides = new Map<string, unknown>([['meta.updatedAt', ts]])
+                const overrides = new Map<string, unknown>([
+                    [JSON.stringify(['meta', 'updatedAt']), ts],
+                ])
                 const result = applyOverridesAtPaths(
                     {
                         name: 'x',
@@ -905,7 +962,9 @@ describe('diff utilities', () => {
                     updatedAt: serverTimestamp(),
                 }
                 const ts = Timestamp.fromMillis(5000)
-                const overrides = new Map<string, unknown>([['updatedAt', ts]])
+                const overrides = new Map<string, unknown>([
+                    [JSON.stringify(['updatedAt']), ts],
+                ])
 
                 applyOverridesAtPaths(original, overrides)
 
@@ -922,7 +981,9 @@ describe('diff utilities', () => {
                 }
                 const result = applyOverridesAtPaths(
                     merged,
-                    new Map<string, unknown>([['a.meta.updatedAt', ts]])
+                    new Map<string, unknown>([
+                        [JSON.stringify(['a', 'meta', 'updatedAt']), ts],
+                    ])
                 )
 
                 expect(result.a.meta.updatedAt).toBe(ts)

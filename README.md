@@ -325,6 +325,10 @@ path, and a snapshot reuses every document and nested object whose value did
 not change. Unchanged data keeps its identity, so `React.memo` and `useMemo`
 keyed on it hold across edits, write confirmations, and collaborator changes.
 
+Pending `serverTimestamp()` values display as a frozen local `Timestamp` until
+the server confirms the write. Literal dotted field names (including nested
+map keys) are preserved; the write still sends the sentinel to Firestore.
+
 Treat the data as immutable. Outside production builds, Firestate deep-freezes
 its state, so a mutation such as `space.name = 'x'` throws a `TypeError`.
 Change data through `update`, `set`, `add`, or `remove`.

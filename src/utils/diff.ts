@@ -861,8 +861,8 @@ export const unflattenDiff = (
 // leaves the optimistic UI with a `FieldValue` object sitting at the
 // field — components can't render it. The display-override layer
 // captures `Timestamp.now()` at the moment a sentinel first enters
-// `localState`, stores it keyed by dotted path, and substitutes it into
-// the merged view at read time. The captured Timestamp is frozen for the
+// `localState`, stores it keyed by JSON-encoded path segments, and
+// substitutes it into the merged view at read time. The captured Timestamp is frozen for the
 // lifetime of the sentinel (it doesn't drift forward on re-renders), and
 // the entry is dropped automatically once the sentinel leaves
 // `localState` — either because the server ack cleared `localState`, or
@@ -876,24 +876,25 @@ export const unflattenDiff = (
 // ---------------------------------------------------------------------------
 
 /**
- * Walk a state object collecting every dotted path that currently holds
+ * Walk a state object collecting every JSON-encoded segment path that holds
  * a `serverTimestamp()` sentinel. Arrays are not traversed — Firestore
  * doesn't allow sentinels inside arrays. Non-plain objects (Timestamps,
- * DocumentReferences, …) are leaves.
+ * DocumentReferences, …) are leaves. JSON encoding preserves literal dots
+ * (and other special characters) while giving paths stable Map/Set identity.
  *
  * @internal
  */
 export const collectServerTimestampPaths = (
     state: Record<string, unknown> | null | undefined,
-    prefix = '',
+    prefix: string[] = [],
     out: Set<string> = new Set()
 ): Set<string> => {
     if (!state) return out
     for (const key of Object.keys(state)) {
         const value = state[key]
-        const path = prefix ? `${prefix}.${key}` : key
+        const path = [...prefix, key]
         if (isServerTimestamp(value)) {
-            out.add(path)
+            out.add(JSON.stringify(path))
             continue
         }
         if (isPlainObject(value)) {
@@ -954,8 +955,8 @@ const setAtPath = (
 }
 
 /**
- * Apply a path → value override map to a merged view, returning a new
- * object. Used by document.ts / collection.ts to substitute display
+ * Apply a JSON-encoded segment path → value override map to a merged view,
+ * returning a new object. Used by document.ts / collection.ts to substitute display
  * values for sentinels still present in `localState`. Only the objects on an
  * override path are copied; everything else keeps its identity.
  *
@@ -967,7 +968,7 @@ export const applyOverridesAtPaths = <T extends FirestoreObject>(
 ): T => {
     let result = merged as Record<string, unknown>
     for (const [path, value] of overrides) {
-        result = setAtPath(result, path.split('.'), value)
+        result = setAtPath(result, JSON.parse(path) as string[], value)
     }
     return result as T
 }
