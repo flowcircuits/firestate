@@ -611,6 +611,44 @@ export const applyDiff = <T extends FirestoreObject>(
 }
 
 /**
+ * Undo in `current` the change from `before` to `after`: every path that change
+ * touched gets its `before` value back, and all other paths stay as they are.
+ *
+ * Use this instead of `applyDiff(current, computeDiff(after, before))`, which
+ * cannot bring back a removed empty map because a diff has no entry for it.
+ *
+ * @internal
+ */
+export const revertChange = <T extends FirestoreObject>(
+    current: T,
+    before: T,
+    after: T
+): T => {
+    const result: Record<string, unknown> = { ...current }
+    for (const key of new Set([
+        ...Object.keys(before),
+        ...Object.keys(after),
+    ])) {
+        const beforeValue = before[key]
+        const afterValue = after[key]
+        const currentValue = result[key]
+        if (isDeepEqual(beforeValue, afterValue)) continue
+        if (beforeValue === undefined) {
+            delete result[key]
+        } else if (
+            isPlainObject(beforeValue) &&
+            isPlainObject(afterValue) &&
+            isPlainObject(currentValue)
+        ) {
+            result[key] = revertChange(currentValue, beforeValue, afterValue)
+        } else {
+            result[key] = beforeValue
+        }
+    }
+    return result as T
+}
+
+/**
  * Return `next`, but reuse every subtree of `prev` that is deeply equal to the
  * matching subtree of `next`. When the whole value is equal, `prev` itself is
  * returned. Lets a fresh snapshot keep the identity of everything that did not

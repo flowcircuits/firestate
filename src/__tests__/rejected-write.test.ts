@@ -9,7 +9,7 @@ vi.mock('firebase/firestore', async () => {
     return buildFirestoreMock(actual as unknown as Record<string, unknown>)
 })
 
-import { FieldPath, increment } from 'firebase/firestore'
+import { deleteField, FieldPath, increment } from 'firebase/firestore'
 import { createHarness, type Harness } from './test-harness'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
@@ -414,6 +414,87 @@ describe.each([
         expectClean(t)
     })
 
+    it('stays failed until the server accepts the retry', async () => {
+        const t = open()
+        t.snapshot({ f: 'A', g: 0 })
+        t.update({ f: 'B' })
+        await sync(t)
+        t.snapshot({ f: 'B', g: 0 })
+        await reject()
+        t.snapshot({ f: 'A', g: 0 })
+        await sync(t)
+        t.snapshot({ f: 'B', g: 0 })
+        expectFailed(t)
+        await resolve()
+        expectClean(t)
+    })
+
+    it('settles when two overlapping retries end differently', async () => {
+        const t = open()
+        t.snapshot({ f: 'A', g: 0 })
+        t.update({ f: 'B' })
+        await sync(t)
+        t.snapshot({ f: 'B', g: 0 })
+        await reject()
+        t.snapshot({ f: 'A', g: 0 })
+        await sync(t)
+        await sync(t)
+        await reject()
+        t.snapshot({ f: 'B', g: 0 })
+        expectFailed(t)
+        await resolve()
+        expect(t.data()).toEqual({ f: 'B', g: 0 })
+        expectClean(t)
+    })
+
+    it('keeps the rejected removal of an empty map', async () => {
+        const t = open()
+        t.snapshot({ f: 'A', g: 0, map: {} })
+        t.update({ map: deleteField() })
+        await sync(t)
+        t.snapshot({ f: 'A', g: 0 })
+        await reject()
+        t.snapshot({ f: 'A', g: 0, map: {} })
+        expect(t.data()).toEqual({ f: 'A', g: 0 })
+        expectFailed(t)
+        await sync(t)
+        expect(t.write().fieldArgs).toEqual([
+            new FieldPath('map'),
+            deleteField(),
+        ])
+    })
+
+    describe('when the server already held the rejected value', () => {
+        // No rollback snapshot follows, so the server still holds B.
+        const rejectB = async () => {
+            const t = open()
+            t.snapshot({ f: 'A', g: 0 })
+            t.update({ f: 'B' })
+            await sync(t)
+            t.snapshot({ f: 'B', g: 0 })
+            await reject()
+            t.update({ f: 'A' })
+            return t
+        }
+
+        it('writes a newer edit back to the old value', async () => {
+            const t = await rejectB()
+            await sync(t)
+            expect(t.write().fieldArgs).toEqual([new FieldPath('f'), 'A'])
+            t.snapshot({ f: 'A', g: 0 })
+            await resolve()
+            expectClean(t)
+        })
+
+        it('keeps that edit through a snapshot of another field', async () => {
+            const t = await rejectB()
+            t.snapshot({ f: 'B', g: 7 })
+            expect(t.data()).toEqual({ f: 'A', g: 7 })
+            await sync(t)
+            expect(t.write().fieldArgs).toEqual([new FieldPath('f'), 'A'])
+        })
+    })
+
     it('does not leave the store unsynced when stopped before the rejection', async () => {
         const t = open()
         t.snapshot({ f: 'A', g: 0 })
@@ -478,4 +559,29 @@ it('restores only the documents of the rejected batch', async () => {
         ])
     )
     expect(ops).toHaveLength(3)
+})
+
+it('recreates a document whose rejected delete the user undid', async () => {
+    let undo: (() => void) | undefined
+    const sub = createCollectionSubscription({
+        store,
+        definition: colDef,
+        onPushUndo: (action) => (undo = action),
+    })
+    stop = sub.stop
+    sub.load()
+    h.fireCollectionSnapshot({ X: { f: 'A', g: 0 } })
+    sub.getHandle().remove('X')
+    void sub.sync()
+    await flush()
+    h.fireCollectionSnapshot({})
+    h.rejectNextCommit('permission-denied')
+    await flush()
+    // No rollback snapshot: the document may be gone, so an update could fail.
+    undo?.()
+    void sub.sync()
+    await flush()
+    expect(h.pendingCommits()[0]?.ops).toMatchObject([
+        { type: 'set', data: { id: 'X', f: 'A', g: 0 } },
+    ])
 })

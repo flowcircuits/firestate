@@ -35,6 +35,7 @@ import {
     dropCommittedSentinels,
     freezeDeepInDevelopment,
     isDeepEqual,
+    mergeDiffs,
     observableStateChanged,
     reconcileDisplayOverrides,
     replaceEqualDeep,
@@ -102,16 +103,16 @@ interface DocumentInternalState<T extends FirestoreObject> {
     /** Writes whose promise has not settled, oldest first. */
     outstandingWrites: OutstandingWrite<T>[]
     /**
-     * Error of a rejected write whose edit is still in `localState`. While it
-     * is set, snapshots neither clear `error` nor schedule an autosave: the
-     * edit waits for an explicit `sync()` or a newer edit.
+     * Error of a rejected write whose edit is not saved yet: it is still in
+     * `localState`, or a retry is outstanding. While it is set, snapshots
+     * neither clear `error` nor schedule an autosave, and `isSynced` is false.
      */
     writeError: Error | undefined
     /**
      * The last snapshot data, kept when a rejected write was taken back out of
      * `syncState` and no snapshot has arrived since. Firestore sends no
-     * rollback snapshot when the server already holds the rejected value, and
-     * then a successful retry changes nothing it would report either.
+     * rollback snapshot when the server already holds the rejected value, so
+     * until a snapshot arrives the server may hold either this or `syncState`.
      */
     viewBeforeRejection: { data: T | undefined } | undefined
     /** Whether the pending operation is a full set (create/replace) vs a partial update */
@@ -250,7 +251,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // minLoadTime has elapsed). isLoading already folds in both, so the
         // inverse is the "ready to render" signal.
         isLoaded: !state.isLoading,
-        isSynced: state.localState === undefined,
+        isSynced:
+            state.localState === undefined && state.writeError === undefined,
         error: state.error,
     })
 
@@ -497,6 +499,26 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         state.writeError = undefined
     }
 
+    // A write error lives as long as its edit is unsaved. A retry's echo absorbs
+    // the edit before the server accepts it, so an outstanding retry counts too.
+    const settleWriteError = () => {
+        if (
+            state.localState !== undefined ||
+            state.outstandingWrites.some((write) => write.retriedError)
+        )
+            return
+        clearWriteError()
+    }
+
+    // The user's own edits relative to `baseline`. Until a snapshot confirms the
+    // rollback of a rejected write, the server may still hold what the listener
+    // last showed, so a difference from that view is an edit as well.
+    const getLocalEdits = (baseline: TData, local: TData) => {
+        const edits = computeDiff(baseline, local)
+        const view = state.viewBeforeRejection?.data
+        return view ? mergeDiffs<TData>(edits, computeDiff(view, local)) : edits
+    }
+
     // Submit `payload` and track it until its promise settles.
     const submit = async (
         payload: TData | null,
@@ -508,8 +530,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             payload,
             replacesDocument,
             reported: false,
+            retriedError: state.writeError,
         }
-        const retriedError = state.writeError
         state.inflightLocalState = payload
         state.waitingForUpdate = true
         state.outstandingWrites.push(submission)
@@ -526,7 +548,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             return
         }
         settleOutstandingWrite(state.outstandingWrites, submission)
-        handleWriteSuccess(payload, retriedError)
+        handleWriteSuccess(payload, submission.retriedError)
     }
 
     const handleWriteSuccess = (
@@ -541,8 +563,10 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         if (retriedError === undefined || !unsubscribeListener) return
 
         // The retry carried every pending edit, so an error from before it is
-        // resolved. A write rejected during the retry keeps its own error.
+        // resolved. A write rejected during the retry keeps its own error
+        // while its edit is unsaved.
         if (state.writeError === retriedError) clearWriteError()
+        else settleWriteError()
         const view = state.viewBeforeRejection
         if (view === undefined) {
             notify()
@@ -587,7 +611,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // retry loops on permission errors — that policy is left to the
         // consumer.
         if (!hasUnsubmittedEdit) cancelAutosave()
-        state.writeError = error
+        // Without a local edit, a newer write replaced this one: report the
+        // failure, but there is nothing to retry.
+        state.writeError = state.localState === undefined ? undefined : error
         state.error = error
         store.reportError(error, {
             type: 'document',
@@ -613,10 +639,15 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // No-op if local state already matches what the server holds. This is
         // the path that an undo-of-pending-local takes: the inverse update
         // brings localState back to syncState, and we exit without a write.
-        if (state.syncState && isDeepEqual(state.localState, state.syncState)) {
+        const view = state.viewBeforeRejection
+        if (
+            state.syncState &&
+            isDeepEqual(state.localState, state.syncState) &&
+            (view === undefined || isDeepEqual(state.localState, view.data))
+        ) {
             state.localState = undefined
             state.inflightLocalState = undefined
-            clearWriteError()
+            settleWriteError()
             notify()
             return
         }
@@ -633,7 +664,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
 
         const localState = state.localState
         const diff = state.syncState
-            ? computeDiff(state.syncState, localState)
+            ? getLocalEdits(state.syncState, localState)
             : undefined
 
         // Snapshot exactly what we're committing so the next snapshot's rebase
@@ -666,15 +697,15 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     }
 
     const markWritesReported = () => {
-        state.viewBeforeRejection = undefined
         for (const write of state.outstandingWrites) write.reported = true
     }
 
     // A snapshot supersedes any previous read error. A write error stays until
     // its edit is saved or gone, or the rollback snapshot that follows a
     // rejection would hide the failure at once.
-    const settleErrorAfterSnapshot = () => {
-        if (state.localState === undefined) state.writeError = undefined
+    const settleRejectionAfterSnapshot = () => {
+        state.viewBeforeRejection = undefined
+        settleWriteError()
         state.error = state.writeError
     }
 
@@ -719,7 +750,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             // actual edits survive. Same-field concurrent edits stay
             // last-write-wins — the local edit is preserved and re-sent on the
             // next sync.
-            const userEdits = computeDiff(prevSync, currentLocal)
+            const userEdits = getLocalEdits(prevSync, currentLocal)
             // Drop FieldValue sentinels we already committed: they've been
             // resolved by the server, so newSyncData is the truth. Without
             // this a sentinel never compares equal to its resolved value and
@@ -756,7 +787,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
 
         if (state.localState === undefined) state.isSetOperation = false
-        settleErrorAfterSnapshot()
+        settleRejectionAfterSnapshot()
 
         if (minLoadTimeElapsed) {
             state.isLoading = false
@@ -797,7 +828,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             state.isSetOperation = false
             cancelAutosave()
         }
-        settleErrorAfterSnapshot()
+        settleRejectionAfterSnapshot()
 
         if (state.waitingForUpdate) {
             state.waitingForUpdate = false

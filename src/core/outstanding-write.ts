@@ -1,6 +1,6 @@
 import type { WithFieldValue } from 'firebase/firestore'
 import type { DeepPartial, FirestoreObject } from '../types'
-import { applyDiff, computeDiff } from '../utils/diff'
+import { applyDiff, computeDiff, revertChange } from '../utils/diff'
 
 /**
  * One write handed to Firestore whose promise has not settled. For a
@@ -19,6 +19,8 @@ export interface OutstandingWrite<T> {
     replacesDocument: boolean
     /** Whether a snapshot arrived after submission. */
     reported: boolean
+    /** The earlier write error this write retries, if any. */
+    retriedError: Error | undefined
 }
 
 /** Remove a settled write from `writes` and return the writes made after it. */
@@ -54,13 +56,7 @@ const revertWrite = <T extends FirestoreObject>(
     if (base === undefined) return undefined
     if (payload === null) return view ?? base
     // No view means the document was deleted after this write. Deletes win.
-    return (
-        view &&
-        applyDiff(
-            view,
-            computeDiff(payload, base) as WithFieldValue<DeepPartial<T>>
-        )
-    )
+    return view && revertChange(view, base, payload)
 }
 
 /**

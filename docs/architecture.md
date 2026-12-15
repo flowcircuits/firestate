@@ -337,13 +337,15 @@ back any later write the listener already reported. The rollback snapshot then
 rebases like any other, and `sync()` sends the edit again. This covers updates,
 creations, and deletes, for documents and collections.
 
-- `error` stays set until the edit is saved or nothing is left to save.
-  Snapshots clear only listener errors.
+- `error` stays set and `isSynced` stays `false` until the edit is saved or
+  nothing is left to save. Snapshots clear only listener errors. The echo of a
+  retry does not count as saved; the server must accept the retry.
 - A snapshot does not schedule an autosave while a write error is set, so a
   denied write cannot loop. An explicit `sync()` or a newer edit retries it.
 - Firestore sends no rollback snapshot when the server already holds the
-  rejected value, and a retry then produces no echo. Firestate keeps the last
-  view for that case and settles against it when the retry succeeds.
+  rejected value, and a retry then produces no echo. Until a snapshot arrives,
+  Firestate keeps the last view (`viewBeforeRejection`). A difference from that
+  view counts as an edit too, and a successful retry settles against it.
 - Deletes still win. An update whose document left the listener's view before
   the rejection is not restored. This includes a collection edit that moved its
   own document out of the query.
