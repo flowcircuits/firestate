@@ -493,6 +493,14 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             )
         }
 
+        // An add over a document whose delete was rejected, and that the
+        // listener does not show, is a creation and not an undo of the delete.
+        const view = state.viewBeforeRejection
+        if (view !== undefined && !(id in view) && id in state.syncState) {
+            state.syncState = { ...state.syncState }
+            delete state.syncState[id]
+        }
+
         state.localState = newLocalState
         hasUnsubmittedEdit = true
 
@@ -657,9 +665,10 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         const syncState = state.syncState
 
-        const diff = getLocalEdits(syncState, state.localState)
+        const localState = state.localState
+        const diff = getLocalEdits(syncState, localState)
 
-        if (isDeepEqual(state.localState, syncState)) {
+        if (isDeepEqual(localState, syncState)) {
             const view = state.viewBeforeRejection
             if (view === undefined) {
                 state.localState = undefined
@@ -704,8 +713,16 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 ) {
                     batch.delete(docRef)
                 } else if (!(docId in syncState)) {
-                    // New document - use set to create it
-                    batch.set(docRef, docDiff as Record<string, unknown>)
+                    // New document - use set to create it. The payload is the
+                    // whole document: docDiff can hold a deleteField(), which
+                    // set rejects, when a rejected creation lost a field.
+                    batch.set(
+                        docRef,
+                        computeDiff<FirestoreObject>(
+                            {},
+                            localState[docId]
+                        ) as Record<string, unknown>
+                    )
                 } else {
                     // Existing document — use update with the variadic
                     // FieldPath form (not a flattened dotted-key object) so a

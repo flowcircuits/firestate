@@ -378,6 +378,22 @@ describe.each([
         expectClean(t)
     })
 
+    it('retries a rejected creation that lost a field', async () => {
+        const t = open()
+        t.snapshot(null)
+        t.create({ f: 'N', g: 1, map: { a: 1 } })
+        await sync(t)
+        t.snapshot({ f: 'N', g: 1, map: { a: 1 } })
+        await reject()
+        // The server already held the same document: no rollback snapshot.
+        t.update({ map: deleteField() })
+        await sync(t)
+        const { type, data } = t.write()
+        expect(type).toBe('set')
+        expect(data).toMatchObject({ f: 'N', g: 1 })
+        expect(data).not.toHaveProperty('map')
+    })
+
     it('keeps a rejected delete', async () => {
         const t = open()
         t.snapshot({ f: 'A', g: 0 })
@@ -603,6 +619,23 @@ describe('undo of a rejected collection delete', () => {
         expect(h.commitCount()).toBe(1)
         expect(sub.getState()).toMatchObject({
             data: {},
+            isSynced: true,
+            error: undefined,
+        })
+    })
+    it('creates the document when the app adds it again', async () => {
+        const { sub } = await removeRejected()
+        sub.getHandle().add('X', { f: 'A', g: 0 })
+        void sub.sync()
+        await flush()
+        expect(h.pendingCommits()[0]?.ops).toMatchObject([
+            { type: 'set', data: { id: 'X', f: 'A', g: 0 } },
+        ])
+        h.fireCollectionSnapshot({ X: { f: 'A', g: 0 } })
+        h.resolveNextCommit()
+        await flush()
+        expect(sub.getState()).toMatchObject({
+            data: { X: { f: 'A', g: 0 } },
             isSynced: true,
             error: undefined,
         })
