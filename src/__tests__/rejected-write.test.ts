@@ -561,27 +561,50 @@ it('restores only the documents of the rejected batch', async () => {
     expect(ops).toHaveLength(3)
 })
 
-it('recreates a document whose rejected delete the user undid', async () => {
-    let undo: (() => void) | undefined
-    const sub = createCollectionSubscription({
-        store,
-        definition: colDef,
-        onPushUndo: (action) => (undo = action),
+describe('undo of a rejected collection delete', () => {
+    const removeRejected = async () => {
+        let undo: () => void = () => {}
+        const sub = createCollectionSubscription({
+            store,
+            definition: colDef,
+            onPushUndo: (action) => (undo = action),
+        })
+        stop = sub.stop
+        sub.load()
+        h.fireCollectionSnapshot({ X: { f: 'A', g: 0 } })
+        sub.getHandle().remove('X')
+        void sub.sync()
+        await flush()
+        h.fireCollectionSnapshot({})
+        h.rejectNextCommit('permission-denied')
+        await flush()
+        return { sub, undo }
+    }
+
+    it('brings the document back without a write', async () => {
+        const { sub, undo } = await removeRejected()
+        h.fireCollectionSnapshot({ X: { f: 'A', g: 0 } })
+        undo()
+        await sub.sync()
+        expect(h.commitCount()).toBe(1)
+        expect(sub.getState()).toMatchObject({
+            data: { X: { f: 'A', g: 0 } },
+            isSynced: true,
+            error: undefined,
+        })
     })
-    stop = sub.stop
-    sub.load()
-    h.fireCollectionSnapshot({ X: { f: 'A', g: 0 } })
-    sub.getHandle().remove('X')
-    void sub.sync()
-    await flush()
-    h.fireCollectionSnapshot({})
-    h.rejectNextCommit('permission-denied')
-    await flush()
-    // No rollback snapshot: the document may be gone, so an update could fail.
-    undo?.()
-    void sub.sync()
-    await flush()
-    expect(h.pendingCommits()[0]?.ops).toMatchObject([
-        { type: 'set', data: { id: 'X', f: 'A', g: 0 } },
-    ])
+
+    // The document is deleted, or a collaborator moved it out of the query.
+    // A write from the old copy could recreate or overwrite it.
+    it('writes nothing while the listener does not show the document', async () => {
+        const { sub, undo } = await removeRejected()
+        undo()
+        await sub.sync()
+        expect(h.commitCount()).toBe(1)
+        expect(sub.getState()).toMatchObject({
+            data: {},
+            isSynced: true,
+            error: undefined,
+        })
+    })
 })

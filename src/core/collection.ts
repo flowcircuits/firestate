@@ -37,6 +37,7 @@ import {
     dropCommittedSentinels,
     freezeDeepInDevelopment,
     isDeepEqual,
+    isDiffEmpty,
     mergeDiffs,
     observableStateChanged,
     reconcileDisplayOverrides,
@@ -559,7 +560,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         state.writeError = undefined
     }
 
-    // See document.ts for both.
+    // See document.ts.
     const settleWriteError = () => {
         if (
             state.localState !== undefined ||
@@ -569,15 +570,23 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         clearWriteError()
     }
 
+    // See document.ts. A document in `baseline` but not in the last view is one
+    // whose delete was rejected. The listener reports query membership, not
+    // existence, so bringing it back locally is not an edit: writing it whole
+    // could recreate a deleted document or overwrite a live one.
     const getLocalEdits = (
         baseline: Record<string, TData>,
         local: Record<string, TData>
     ) => {
         const edits = computeDiff<FirestoreObject>(baseline, local)
         const view = state.viewBeforeRejection
-        return view
-            ? mergeDiffs<FirestoreObject>(edits, computeDiff(view, local))
-            : edits
+        if (view === undefined) return edits
+        const visible = Object.fromEntries(
+            Object.entries(local).filter(
+                ([id]) => id in view || !(id in baseline)
+            )
+        )
+        return mergeDiffs<FirestoreObject>(edits, computeDiff(view, visible))
     }
 
     const handleWriteSuccess = (
@@ -648,19 +657,21 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         const syncState = state.syncState
 
-        const view = state.viewBeforeRejection
-        if (
-            isDeepEqual(state.localState, syncState) &&
-            (view === undefined || isDeepEqual(state.localState, view))
-        ) {
-            state.localState = undefined
-            settleWriteError()
-            notify()
-            return
-        }
+        const diff = getLocalEdits(syncState, state.localState)
 
-        const localState = state.localState
-        const diff = getLocalEdits(syncState, localState)
+        if (isDeepEqual(state.localState, syncState)) {
+            const view = state.viewBeforeRejection
+            if (view === undefined) {
+                state.localState = undefined
+                settleWriteError()
+                notify()
+                return
+            }
+            if (isDiffEmpty(diff)) {
+                handleSnapshot(view)
+                return
+            }
+        }
 
         // Snapshot exactly what we're committing so the next snapshot's rebase
         // can recognize committed FieldValue sentinels and drop them. Captured
@@ -692,18 +703,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                     (docDiff as { isEqual: (v: unknown) => boolean }).isEqual(deleteFieldSentinel)
                 ) {
                     batch.delete(docRef)
-                } else if (
-                    !(docId in syncState) ||
-                    (view !== undefined && !(docId in view))
-                ) {
+                } else if (!(docId in syncState)) {
                     // New document - use set to create it
-                    batch.set(
-                        docRef,
-                        computeDiff<FirestoreObject>(
-                            {},
-                            localState[docId]
-                        ) as Record<string, unknown>
-                    )
+                    batch.set(docRef, docDiff as Record<string, unknown>)
                 } else {
                     // Existing document — use update with the variadic
                     // FieldPath form (not a flattened dotted-key object) so a
