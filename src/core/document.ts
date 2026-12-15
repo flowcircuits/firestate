@@ -20,6 +20,11 @@ import type {
     UpdateOptions,
 } from '../types'
 import type { FirestateStore } from './store'
+import {
+    settleOutstandingWrite,
+    withoutDocumentWrite,
+    type OutstandingWrite,
+} from './outstanding-write'
 import { getSnapshotBatcher } from './snapshot-batcher'
 import {
     applyDiff,
@@ -94,6 +99,21 @@ interface DocumentInternalState<T extends FirestoreObject> {
      * `dropCommittedSentinels`.
      */
     committedWrite: T | null | undefined
+    /** Writes whose promise has not settled, oldest first. */
+    outstandingWrites: OutstandingWrite<T>[]
+    /**
+     * Error of a rejected write whose edit is still in `localState`. While it
+     * is set, snapshots neither clear `error` nor schedule an autosave: the
+     * edit waits for an explicit `sync()` or a newer edit.
+     */
+    writeError: Error | undefined
+    /**
+     * The last snapshot data, kept when a rejected write was taken back out of
+     * `syncState` and no snapshot has arrived since. Firestore sends no
+     * rollback snapshot when the server already holds the rejected value, and
+     * then a successful retry changes nothing it would report either.
+     */
+    viewBeforeRejection: { data: T | undefined } | undefined
     /** Whether the pending operation is a full set (create/replace) vs a partial update */
     isSetOperation: boolean
     /**
@@ -191,6 +211,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         waitingForUpdate: false,
         inflightLocalState: undefined,
         committedWrite: undefined,
+        outstandingWrites: [],
+        writeError: undefined,
+        viewBeforeRejection: undefined,
         isSetOperation: false,
         displayOverrides: new Map(),
     }
@@ -198,6 +221,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     const subscribers = new Set<Subscriber<DocumentState<TData>>>()
     let unsubscribeListener: Unsubscribe | null = null
     let autosaveTimeout: ReturnType<typeof setTimeout> | null = null
+    // Whether an edit was made after the last sync() submitted localState.
+    let hasUnsubmittedEdit = false
     let retryTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeElapsed = false
@@ -354,6 +379,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         state.localState = newLocalState
         state.isSetOperation = false
 
+        hasUnsubmittedEdit = true
         notify()
         scheduleAutosave()
     }
@@ -414,6 +440,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         state.localState = deepClone(data)
         state.isSetOperation = true
 
+        hasUnsubmittedEdit = true
         notify()
         scheduleAutosave()
     }
@@ -444,14 +471,20 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         state.localState = null
         state.isSetOperation = false
 
+        hasUnsubmittedEdit = true
         notify()
         scheduleAutosave()
     }
 
-    const scheduleAutosave = () => {
+    const cancelAutosave = () => {
         if (autosaveTimeout) {
             clearTimeout(autosaveTimeout)
+            autosaveTimeout = null
         }
+    }
+
+    const scheduleAutosave = () => {
+        cancelAutosave()
         if (autosave > 0) {
             autosaveTimeout = setTimeout(() => {
                 sync()
@@ -459,31 +492,121 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
     }
 
+    const clearWriteError = () => {
+        if (state.error === state.writeError) state.error = undefined
+        state.writeError = undefined
+    }
+
+    // Submit `payload` and track it until its promise settles.
+    const submit = async (
+        payload: TData | null,
+        replacesDocument: boolean,
+        write: () => Promise<void>
+    ) => {
+        const submission: OutstandingWrite<TData> = {
+            base: state.syncState,
+            payload,
+            replacesDocument,
+            reported: false,
+        }
+        const retriedError = state.writeError
+        state.inflightLocalState = payload
+        state.waitingForUpdate = true
+        state.outstandingWrites.push(submission)
+
+        try {
+            await write()
+        } catch (error) {
+            console.error('Sync failed:', error)
+            const later = settleOutstandingWrite(
+                state.outstandingWrites,
+                submission
+            )
+            handleWriteRejection(error as Error, submission, later)
+            return
+        }
+        settleOutstandingWrite(state.outstandingWrites, submission)
+        handleWriteSuccess(payload, retriedError)
+    }
+
+    const handleWriteSuccess = (
+        payload: TData | null,
+        retriedError: Error | undefined
+    ) => {
+        // The server durably accepted this payload. Record it so the next
+        // snapshot's rebase can recognize committed FieldValue sentinels
+        // (serverTimestamp, increment, …) and drop them instead of
+        // re-deriving and re-writing them forever.
+        if (payload !== null) state.committedWrite = payload
+        if (retriedError === undefined || !unsubscribeListener) return
+
+        // The retry carried every pending edit, so an error from before it is
+        // resolved. A write rejected during the retry keeps its own error.
+        if (state.writeError === retriedError) clearWriteError()
+        const view = state.viewBeforeRejection
+        if (view === undefined) {
+            notify()
+        } else if (view.data === undefined) {
+            handleMissingDocument()
+        } else {
+            handleSnapshot(view.data)
+        }
+    }
+
+    const handleWriteRejection = (
+        error: Error,
+        rejected: OutstandingWrite<TData>,
+        later: OutstandingWrite<TData>[]
+    ) => {
+        // A newer write may be the one in flight; leave its payload alone.
+        if (state.inflightLocalState === rejected.payload) {
+            state.waitingForUpdate = false
+            state.inflightLocalState = undefined
+        }
+
+        // The listener may already have shown this write, which absorbed the
+        // edit into syncState. Take it back out of the baseline and keep what
+        // the user sees as a local edit. Otherwise the rollback snapshot looks
+        // like a server change and drops the edit. After stop() no one can
+        // retry, and a restored edit would leave useIsSynced stuck at false.
+        const view = state.syncState
+        const rolledBack = withoutDocumentWrite(view, rejected, later)
+        if (unsubscribeListener && !isDeepEqual(rolledBack, view)) {
+            state.viewBeforeRejection ??= { data: view }
+            state.syncState = rolledBack
+            if (state.localState === undefined) {
+                state.localState = view ?? null
+                state.isSetOperation = rejected.replacesDocument
+            }
+        }
+
+        // Surface to React: handle.error reflects the failure and the
+        // listener will keep state.localState so consumers can retry by
+        // calling sync() or by issuing another update. Autosave is not
+        // rescheduled, and one armed only by a snapshot is cancelled, to avoid
+        // retry loops on permission errors — that policy is left to the
+        // consumer.
+        if (!hasUnsubmittedEdit) cancelAutosave()
+        state.writeError = error
+        state.error = error
+        store.reportError(error, {
+            type: 'document',
+            path: `${collectionPath}/${documentId}`,
+            operation: 'write',
+        })
+        notify()
+    }
+
     const sync = async () => {
         if (state.localState === undefined) {
             return
         }
+        hasUnsubmittedEdit = false
 
         // Pending delete — issue deleteDoc and let the listener confirm via
         // handleMissingDocument. Undo was already pushed at mutation time.
         if (state.localState === null) {
-            state.inflightLocalState = null
-            state.waitingForUpdate = true
-
-            try {
-                await deleteDoc(docRef)
-            } catch (error) {
-                console.error('Sync failed:', error)
-                state.waitingForUpdate = false
-                state.inflightLocalState = undefined
-                state.error = error as Error
-                store.reportError(error as Error, {
-                    type: 'document',
-                    path: `${collectionPath}/${documentId}`,
-                    operation: 'write',
-                })
-                notify()
-            }
+            await submit(null, false, () => deleteDoc(docRef))
             return
         }
 
@@ -493,87 +616,66 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         if (state.syncState && isDeepEqual(state.localState, state.syncState)) {
             state.localState = undefined
             state.inflightLocalState = undefined
+            clearWriteError()
             notify()
             return
         }
-
-        const wasSetOperation = state.isSetOperation
-        // Keep the explicit set intent until it is absorbed by a snapshot.
-        // A missing snapshot during this write must not mistake it for a
-        // field edit and discard an intentional creation/restore.
 
         // A creation occurs when there's no server state to diff against —
         // either the user explicitly called set() to create the document, or
         // the listener has reported the doc as missing. In both cases we use
         // setDoc.
+        // Keep the explicit set intent until it is absorbed by a snapshot.
+        // A missing snapshot during this write must not mistake it for a
+        // field edit and discard an intentional creation/restore.
         const isCreation = !state.syncState
-        const useSetDoc = wasSetOperation || isCreation
+        const useSetDoc = state.isSetOperation || isCreation
 
+        const localState = state.localState
         const diff = state.syncState
-            ? computeDiff(state.syncState, state.localState)
+            ? computeDiff(state.syncState, localState)
             : undefined
 
         // Snapshot exactly what we're committing so the next snapshot's rebase
-        // can recognize committed FieldValue sentinels and drop them. Captured
-        // in a local const before the await — NOT read back from shared state —
-        // because Firestore fires a local-cache echo snapshot (hasPendingWrites:
-        // true) before this write acks, and handleSnapshot clears
-        // state.inflightLocalState. Reading it back at line `committedWrite = …`
-        // would then capture `undefined`, losing the sentinel record and making
-        // serverTimestamp churn / increment double-apply. Mirrors collection.ts.
-        const committing = deepClone(state.localState)
-        state.inflightLocalState = committing
-
-        state.waitingForUpdate = true
-
-        try {
+        // can recognize committed FieldValue sentinels and drop them. It is
+        // passed along, NOT read back from shared state after the await,
+        // because Firestore fires a local-cache echo snapshot
+        // (hasPendingWrites: true) before this write acks, and handleSnapshot
+        // clears state.inflightLocalState. Mirrors collection.ts.
+        await submit(deepClone(localState), useSetDoc, async () => {
             if (useSetDoc) {
                 // Full set / creation — use setDoc to create or completely
                 // replace the document.
-                await setDoc(docRef, state.localState as TData)
-            } else {
-                // Partial update — use updateDoc with the variadic FieldPath
-                // form (not a flattened dotted-key object) so that a "." inside
-                // a map key (e.g. an email key `a@b.com`) is preserved as a
-                // literal segment instead of being re-parsed as a path
-                // separator. updateDoc still fails if the document doesn't
-                // exist, so deleted docs are not accidentally recreated.
-                const args = diffToFieldPathArgs(
-                    diff as Record<string, unknown>
-                )
-                if (args.length) {
-                    await updateDoc(
-                        docRef,
-                        ...(args as [
-                            string | FieldPath,
-                            unknown,
-                            ...unknown[]
-                        ])
-                    )
-                }
+                await setDoc(docRef, localState)
+                return
             }
-            // The server durably accepted this payload. Record it so the next
-            // snapshot's rebase can recognize committed FieldValue sentinels
-            // (serverTimestamp, increment, …) and drop them instead of
-            // re-deriving and re-writing them forever.
-            state.committedWrite = committing
-        } catch (error) {
-            console.error('Sync failed:', error)
-            state.waitingForUpdate = false
-            state.inflightLocalState = undefined
-            // Surface to React: handle.error reflects the failure and the
-            // listener will keep state.localState so consumers can retry by
-            // calling sync() or by issuing another update. Autosave is not
-            // automatically rescheduled to avoid retry loops on permission
-            // errors — that policy is left to the consumer.
-            state.error = error as Error
-            store.reportError(error as Error, {
-                type: 'document',
-                path: `${collectionPath}/${documentId}`,
-                operation: 'write',
-            })
-            notify()
-        }
+            // Partial update — use updateDoc with the variadic FieldPath
+            // form (not a flattened dotted-key object) so that a "." inside
+            // a map key (e.g. an email key `a@b.com`) is preserved as a
+            // literal segment instead of being re-parsed as a path
+            // separator. updateDoc still fails if the document doesn't
+            // exist, so deleted docs are not accidentally recreated.
+            const args = diffToFieldPathArgs(diff as Record<string, unknown>)
+            if (args.length) {
+                await updateDoc(
+                    docRef,
+                    ...(args as [string | FieldPath, unknown, ...unknown[]])
+                )
+            }
+        })
+    }
+
+    const markWritesReported = () => {
+        state.viewBeforeRejection = undefined
+        for (const write of state.outstandingWrites) write.reported = true
+    }
+
+    // A snapshot supersedes any previous read error. A write error stays until
+    // its edit is saved or gone, or the rollback snapshot that follows a
+    // rejection would hide the failure at once.
+    const settleErrorAfterSnapshot = () => {
+        if (state.localState === undefined) state.writeError = undefined
+        state.error = state.writeError
     }
 
     const handleSnapshot = (snapshotData: TData) => {
@@ -589,8 +691,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             snapshotData
         )
         state.syncState = newSyncData
-        // A successful snapshot supersedes any previous read or write error.
-        state.error = undefined
+        markWritesReported()
 
         // The rebase below runs on EVERY snapshot, using `prevSync` as the
         // baseline, regardless of whether one of our own writes happened to be
@@ -644,9 +745,18 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             state.localState = absorbed
                 ? undefined
                 : replaceEqualDeep(currentLocal, rebasedLocalState)
+        } else if (
+            state.writeError !== undefined &&
+            currentLocal !== undefined &&
+            isDeepEqual(currentLocal, newSyncData)
+        ) {
+            // A retried creation has landed. Normally the autosave scheduled
+            // below settles a creation, but a failed edit gets none.
+            state.localState = undefined
         }
 
         if (state.localState === undefined) state.isSetOperation = false
+        settleErrorAfterSnapshot()
 
         if (minLoadTimeElapsed) {
             state.isLoading = false
@@ -655,8 +765,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
 
         // If local edits exist and aren't currently being synced, schedule an
         // autosave. Covers the case where set() ran before the first snapshot
-        // arrived and the initial sync attempt bailed early.
-        if (state.localState !== undefined) {
+        // arrived and the initial sync attempt bailed early. An edit whose write
+        // was rejected waits for an explicit retry instead.
+        if (state.localState !== undefined && state.writeError === undefined) {
             scheduleAutosave()
         }
 
@@ -669,7 +780,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     const handleMissingDocument = () => {
         const wasExisting = state.syncState !== undefined
         state.syncState = undefined
-        state.error = undefined
+        markWritesReported()
         // Drop any committed-write record: it described a now-deleted doc and
         // must not be matched against a future recreation snapshot.
         state.committedWrite = undefined
@@ -684,11 +795,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         ) {
             state.localState = undefined
             state.isSetOperation = false
-            if (autosaveTimeout) {
-                clearTimeout(autosaveTimeout)
-                autosaveTimeout = null
-            }
+            cancelAutosave()
         }
+        settleErrorAfterSnapshot()
 
         if (state.waitingForUpdate) {
             state.waitingForUpdate = false
@@ -759,10 +868,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             unsubscribeListener()
             unsubscribeListener = null
         }
-        if (autosaveTimeout) {
-            clearTimeout(autosaveTimeout)
-            autosaveTimeout = null
-        }
+        cancelAutosave()
         if (retryTimeout) {
             clearTimeout(retryTimeout)
             retryTimeout = null

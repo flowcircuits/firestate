@@ -71,6 +71,8 @@ test harness live in `src/__tests__/`.
   update, delete, sync, conflict rebase.
 - `src/core/collection.ts` - collection subscription, add, update, remove,
   batched sync, lazy loading.
+- `src/core/outstanding-write.ts` - tracks unsettled writes and takes a rejected
+  one back out of the confirmed state.
 - `src/core/shared-subscription.ts` - per-store, per-definition registry that
   ref-counts subscriptions keyed by `(path, doc id / query)` so every hook on
   the same resource shares one listener and one state. `readOnly` is a per-handle
@@ -218,6 +220,11 @@ Preserve these unless the task explicitly changes them.
   the baseline advances. Untouched fields follow the server; the client's own
   edits survive; same-field concurrent edits stay last-write-wins (local edit
   preserved and re-sent). Do not gate this rebase on `waitingForUpdate`.
+- A rejected write stays available for an explicit retry, even after its
+  optimistic echo: the edit stays in `localState`, `isSynced` is `false`, and
+  `error` is set until the edit is saved or nothing is left to save. Snapshots
+  must not clear that error or schedule an autosave for it, or a denied write
+  retries forever. See "Rejected writes" in `docs/architecture.md`.
 - State is structurally shared and immutable. Mutations copy only the changed
   path (`applyDiff`), snapshots reuse every equal document and nested object of
   the current view (`replaceEqualDeep`), and the rebase does the same against
@@ -250,6 +257,7 @@ Add or update focused tests near the behavior being changed:
 - Diff behavior: `src/utils/diff.test.ts`.
 - Structural sharing and dev-mode freezing (identity across edits, snapshots,
   and rebases): `src/__tests__/structural-sharing.test.ts`.
+- Rejected writes and retry: `src/__tests__/rejected-write.test.ts`.
 - Snapshot burst batching: `src/__tests__/snapshot-batching.test.ts`.
 - Undo behavior: `src/utils/undo.test.ts`.
 - Store/global sync behavior: `src/core/store.test.ts`.

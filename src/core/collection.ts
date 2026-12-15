@@ -22,6 +22,11 @@ import type {
     UpdateOptions,
 } from '../types'
 import type { FirestateStore } from './store'
+import {
+    settleOutstandingWrite,
+    withoutCollectionWrite,
+    type OutstandingWrite,
+} from './outstanding-write'
 import { getSnapshotBatcher } from './snapshot-batcher'
 import {
     applyDiff,
@@ -130,6 +135,12 @@ interface CollectionInternalState<T extends FirestoreObject> {
      * `dropCommittedSentinels`.
      */
     committedWrite: Record<string, T> | undefined
+    /** Batches whose commit has not settled, oldest first. */
+    outstandingWrites: OutstandingWrite<Record<string, T>>[]
+    /** Error of a rejected batch whose edits are still local. See document.ts. */
+    writeError: Error | undefined
+    /** See document.ts for the full contract. */
+    viewBeforeRejection: Record<string, T> | undefined
     /**
      * Frozen display values for `serverTimestamp()` sentinels currently
      * sitting in `localState`. Keyed by JSON-encoded path segments (including
@@ -210,12 +221,17 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         isActive: !lazy,
         error: undefined,
         committedWrite: undefined,
+        outstandingWrites: [],
+        writeError: undefined,
+        viewBeforeRejection: undefined,
         displayOverrides: new Map(),
     }
 
     const subscribers = new Set<Subscriber<CollectionState<TData>>>()
     let unsubscribeListener: Unsubscribe | null = null
     let autosaveTimeout: ReturnType<typeof setTimeout> | null = null
+    // Whether an edit was made after the last sync() submitted localState.
+    let hasUnsubmittedEdit = false
     let minLoadTimeout: ReturnType<typeof setTimeout> | null = null
     let retryTimeout: ReturnType<typeof setTimeout> | null = null
     let minLoadTimeElapsed = false
@@ -393,6 +409,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         }
 
         state.localState = newLocalState
+        hasUnsubmittedEdit = true
 
         notify()
         scheduleAutosave()
@@ -474,6 +491,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         }
 
         state.localState = newLocalState
+        hasUnsubmittedEdit = true
 
         notify()
         scheduleAutosave()
@@ -512,20 +530,85 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         }
 
         state.localState = newLocalState
+        hasUnsubmittedEdit = true
 
         notify()
         scheduleAutosave()
     }
 
-    const scheduleAutosave = () => {
+    const cancelAutosave = () => {
         if (autosaveTimeout) {
             clearTimeout(autosaveTimeout)
+            autosaveTimeout = null
         }
+    }
+
+    const scheduleAutosave = () => {
+        cancelAutosave()
         if (autosave > 0) {
             autosaveTimeout = setTimeout(() => {
                 sync()
             }, autosave)
         }
+    }
+
+    const clearWriteError = () => {
+        if (state.error === state.writeError) state.error = undefined
+        state.writeError = undefined
+    }
+
+    const handleWriteSuccess = (
+        payload: Record<string, TData>,
+        retriedError: Error | undefined
+    ) => {
+        // The server durably accepted this batch — record it for the
+        // next snapshot's rebase to drop committed sentinels.
+        state.committedWrite = payload
+        if (retriedError === undefined || !unsubscribeListener) return
+
+        // The retry carried every pending edit, so an error from before it is
+        // resolved. A batch rejected during the retry keeps its own error.
+        if (state.writeError === retriedError) clearWriteError()
+        if (state.viewBeforeRejection === undefined) notify()
+        else handleSnapshot(state.viewBeforeRejection)
+    }
+
+    const handleWriteRejection = (
+        error: Error,
+        rejected: OutstandingWrite<Record<string, TData>>,
+        later: OutstandingWrite<Record<string, TData>>[]
+    ) => {
+        // A newer batch may be the one in flight; leave its payload alone.
+        if (state.inflightLocalState === rejected.payload) {
+            state.inflightLocalState = undefined
+        }
+
+        // Take the rejected batch back out of the baseline and keep what the
+        // user sees as local edits, so the rollback snapshot cannot drop them.
+        // See document.ts.
+        const view = state.syncState
+        if (view !== undefined && unsubscribeListener) {
+            const rolledBack = withoutCollectionWrite(view, rejected, later)
+            if (!isDeepEqual(rolledBack, view)) {
+                state.viewBeforeRejection ??= view
+                state.syncState = rolledBack
+                state.localState ??= view
+            }
+        }
+
+        // Surface to React: handle.error reflects the failure and the
+        // listener will keep state.localState so consumers can retry by
+        // calling sync(). Autosave is not rescheduled, and one armed only by a
+        // snapshot is cancelled, to avoid retry loops on permission errors.
+        if (!hasUnsubmittedEdit) cancelAutosave()
+        state.writeError = error
+        state.error = error
+        store.reportError(error, {
+            type: 'collection',
+            path: collectionPath,
+            operation: 'write',
+        })
+        notify()
     }
 
     const sync = async () => {
@@ -534,11 +617,13 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // localState bails when syncState is undefined. This guard is purely
         // defensive against a direct sync() call after stop().
         if (state.syncState === undefined) return
+        hasUnsubmittedEdit = false
 
         const syncState = state.syncState
 
         if (isDeepEqual(state.localState, syncState)) {
             state.localState = undefined
+            clearWriteError()
             notify()
             return
         }
@@ -553,6 +638,14 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // before the await because localState may be re-edited mid-flight.
         const committing = deepClone(state.localState)
         state.inflightLocalState = committing
+        const submission: OutstandingWrite<Record<string, TData>> = {
+            base: syncState,
+            payload: committing,
+            replacesDocument: false,
+            reported: false,
+        }
+        state.outstandingWrites.push(submission)
+        const retriedError = state.writeError
 
         try {
             const batch = writeBatch(firestore)
@@ -597,32 +690,20 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             }
 
             await batch.commit()
-            // The server durably accepted this batch — record it for the
-            // next snapshot's rebase to drop committed sentinels.
-            state.committedWrite = committing
         } catch (error) {
             console.error('Collection sync failed:', error)
-            state.inflightLocalState = undefined
-            // Surface to React: handle.error reflects the failure and the
-            // listener will keep state.localState so consumers can retry by
-            // calling sync(). Autosave is not automatically rescheduled to
-            // avoid retry loops on permission errors.
-            state.error = error as Error
-            store.reportError(error as Error, {
-                type: 'collection',
-                path: collectionPath,
-                operation: 'write',
-            })
-            notify()
+            const later = settleOutstandingWrite(
+                state.outstandingWrites,
+                submission
+            )
+            handleWriteRejection(error as Error, submission, later)
+            return
         }
+        settleOutstandingWrite(state.outstandingWrites, submission)
+        handleWriteSuccess(committing, retriedError)
     }
 
-    const handleSnapshot = (docs: Array<{ id: string; data: TData }>) => {
-        const snapshotState: Record<string, TData> = {}
-        for (const { id, data } of docs) {
-            snapshotState[id] = { ...data, id } as TData
-        }
-
+    const handleSnapshot = (snapshotState: Record<string, TData>) => {
         // `prevSync` is the BASELINE: the server snapshot our pending local
         // edits are measured against. Advanced to `newSyncState` here, after
         // capturing it for the rebase below.
@@ -636,8 +717,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             snapshotState
         )
         state.syncState = newSyncState
-        // A successful snapshot supersedes any previous read or write error.
-        state.error = undefined
+        state.viewBeforeRejection = undefined
+        for (const write of state.outstandingWrites) write.reported = true
 
         const inflight = state.inflightLocalState
         state.inflightLocalState = undefined
@@ -710,6 +791,11 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 : rebasedLocalState
         }
 
+        // A snapshot supersedes any previous read error. A write error stays
+        // until its edits are saved or gone — see document.ts.
+        if (state.localState === undefined) state.writeError = undefined
+        state.error = state.writeError
+
         if (minLoadTimeElapsed) {
             state.isLoading = false
         }
@@ -717,8 +803,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         // If a rebase produced fresh local edits, ensure they flush. The
         // user's update() during the inflight write already scheduled an
-        // autosave, so this is mostly defensive.
-        if (state.localState !== undefined) {
+        // autosave, so this is mostly defensive. Edits whose batch was rejected
+        // wait for an explicit retry instead.
+        if (state.localState !== undefined && state.writeError === undefined) {
             scheduleAutosave()
         }
 
@@ -762,11 +849,14 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         unsubscribeListener = onSnapshot(
             q,
             (snapshot) => {
-                const docs = snapshot.docs.map((docSnap) => ({
-                    id: docSnap.id,
-                    data: docSnap.data() as TData,
-                }))
-                handleSnapshot(docs)
+                const snapshotState: Record<string, TData> = {}
+                for (const docSnap of snapshot.docs) {
+                    snapshotState[docSnap.id] = {
+                        ...(docSnap.data() as TData),
+                        id: docSnap.id,
+                    }
+                }
+                handleSnapshot(snapshotState)
             },
             handleError
         )
@@ -803,10 +893,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             unsubscribeListener()
             unsubscribeListener = null
         }
-        if (autosaveTimeout) {
-            clearTimeout(autosaveTimeout)
-            autosaveTimeout = null
-        }
+        cancelAutosave()
         if (minLoadTimeout) {
             clearTimeout(minLoadTimeout)
             minLoadTimeout = null

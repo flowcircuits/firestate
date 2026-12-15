@@ -53,7 +53,7 @@ export interface DocumentState<T> {
     isLoaded: boolean
     /** Whether all local changes have synced to Firestore (no pending writes) */
     isSynced: boolean
-    /** Error from listener, if any */
+    /** Listener error, or the rejection of a write that is still pending, if any */
     error: Error | undefined
 }
 
@@ -76,7 +76,7 @@ export interface CollectionState<T> {
     isSynced: boolean
     /** Whether the collection has been activated (for lazy loading) */
     isActive: boolean
-    /** Error from listener, if any */
+    /** Listener error, or the rejection of a write that is still pending, if any */
     error: Error | undefined
 }
 
@@ -137,7 +137,7 @@ export interface DocumentHandle<T extends FirestoreObject> {
     isLoaded: boolean
     /** Force sync pending changes immediately */
     sync: () => Promise<void>
-    /** Error from listener, if any */
+    /** Listener error, or the rejection of a write that is still pending, if any */
     error: Error | undefined
     /**
      * Firestore document reference. Undefined when the hook was called with
@@ -193,7 +193,7 @@ export interface CollectionHandle<T extends FirestoreObject> {
     load: () => void
     /** Force sync pending changes immediately */
     sync: () => Promise<void>
-    /** Error from listener, if any */
+    /** Listener error, or the rejection of a write that is still pending, if any */
     error: Error | undefined
     /**
      * Firestore collection reference. Undefined when the hook was called with

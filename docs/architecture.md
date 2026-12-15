@@ -322,6 +322,32 @@ inflight window) is what prevents a concurrent snapshot from leaving a pending
 edit on a stale base — the cause of the optimistic-revert / collaborator-clobber
 class of bugs.
 
+### Rejected writes
+
+Firestore shows a write to the listener before the server accepts it (the
+echo), and that snapshot absorbs the edit into `syncState`. If the server then
+rejects the write, Firestore rejects the promise first and sends a rollback
+snapshot second. Measured against the echo, the rollback looks like a server
+change and would drop the edit.
+
+So each subscription records its outstanding writes
+(`src/core/outstanding-write.ts`). When one is rejected, Firestate takes that
+write back out of `syncState`, keeps the current view as `localState`, and puts
+back any later write the listener already reported. The rollback snapshot then
+rebases like any other, and `sync()` sends the edit again. This covers updates,
+creations, and deletes, for documents and collections.
+
+- `error` stays set until the edit is saved or nothing is left to save.
+  Snapshots clear only listener errors.
+- A snapshot does not schedule an autosave while a write error is set, so a
+  denied write cannot loop. An explicit `sync()` or a newer edit retries it.
+- Firestore sends no rollback snapshot when the server already holds the
+  rejected value, and a retry then produces no echo. Firestate keeps the last
+  view for that case and settles against it when the retry succeeds.
+- Deletes still win. An update whose document left the listener's view before
+  the rejection is not restored. This includes a collection edit that moved its
+  own document out of the query.
+
 ## Collection Subscriptions
 
 `src/core/collection.ts` owns collection behavior.
