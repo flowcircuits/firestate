@@ -310,11 +310,21 @@ the user's actual edits are preserved. If the rebase leaves nothing differing
 from the server, `localState` is dropped and the subscription is back in sync.
 
 For both documents and collections, the first snapshot after a write is
-submitted also reapplies edits measured against that write's captured payload.
+submitted also reapplies edits measured against what that write shows.
 This preserves a newer local edit made before the listener echo, even when it
 returns a field to its previous snapshot value (`A → write B → edit A`). The
 echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
+
+Two writes can be in flight before the listener shows the first (`write B →
+write C → undo to B`). Snapshots arrive in submission order, so the echo of B
+comes first and equals the undo. Each subscription therefore keeps the writes no
+snapshot has shown yet (`unreportedWrites`), each with the view it should
+produce. When a snapshot shows an older write but not the newest one, Firestate
+keeps the local edit dirty, moves the remaining writes onto that snapshot, and
+waits for the echo of C. `sync()` in between sends the undo, although it equals
+`syncState`. A snapshot that matches no older write is treated as the newest
+one's, so a write that raises no snapshot cannot hold an edit for long.
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the

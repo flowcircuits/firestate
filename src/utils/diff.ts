@@ -1,6 +1,7 @@
 import {
     deleteField,
     FieldPath,
+    FieldValue,
     serverTimestamp,
     Timestamp,
     WithFieldValue,
@@ -296,6 +297,53 @@ export const dropCommittedSentinels = (
         }
     }
     return edits
+}
+
+/**
+ * Whether `snapshot` shows `diff`, a change to `before`.
+ *
+ * Firestore stores a transform sentinel or a `Date` as another value, so those
+ * fields cannot be compared. They count only when `diff` has no other field,
+ * and then one of them must at least differ from its `before` value.
+ *
+ * @internal
+ */
+export const showsChange = (
+    snapshot: FirestoreObject,
+    before: FirestoreObject,
+    diff: Record<string, unknown>
+): boolean => {
+    let hasComparable = false
+    let hasConverted = false
+
+    const matches = (
+        change: Record<string, unknown>,
+        shown: Record<string, unknown>,
+        prior: Record<string, unknown>
+    ): boolean =>
+        Object.entries(change).every(([key, value]) => {
+            const shownValue = shown[key]
+            const priorValue = prior[key]
+            if (isPlainObject(value)) {
+                return matches(
+                    value,
+                    isPlainObject(shownValue) ? shownValue : {},
+                    isPlainObject(priorValue) ? priorValue : {}
+                )
+            }
+            if (isDeleteField(value)) {
+                hasComparable = true
+                return shownValue === undefined
+            }
+            if (value instanceof FieldValue || value instanceof Date) {
+                hasConverted ||= !valuesEqualForNoOp(shownValue, priorValue)
+                return true
+            }
+            hasComparable = true
+            return valuesEqualForNoOp(shownValue, value)
+        })
+
+    return matches(diff, snapshot, before) && (hasComparable || hasConverted)
 }
 
 /**

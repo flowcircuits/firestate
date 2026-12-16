@@ -23,7 +23,11 @@ import type {
 } from '../types'
 import type { FirestateStore } from './store'
 import {
+    absorbOlderEcho,
+    applyCollectionWrite,
+    getAwaitedWrite,
     settleOutstandingWrite,
+    trackWrite,
     withoutCollectionWrite,
     type OutstandingWrite,
 } from './outstanding-write'
@@ -124,8 +128,6 @@ export interface CollectionOptions<TData extends FirestoreObject> {
 interface CollectionInternalState<T extends FirestoreObject> {
     syncState: Record<string, T> | undefined
     localState: Record<string, T> | undefined
-    /** Submitted local state, consumed by the next snapshot's rebase. */
-    inflightLocalState: Record<string, T> | undefined
     isLoading: boolean
     isActive: boolean
     error: Error | undefined
@@ -139,6 +141,8 @@ interface CollectionInternalState<T extends FirestoreObject> {
     committedWrite: Record<string, T> | undefined
     /** Batches whose commit has not settled, oldest first. */
     outstandingWrites: OutstandingWrite<Record<string, T>>[]
+    /** Batches no snapshot has shown yet, oldest first. See document.ts. */
+    unreportedWrites: OutstandingWrite<Record<string, T>>[]
     /** Error of a rejected batch whose edits are not saved yet. See document.ts. */
     writeError: Error | undefined
     /** See document.ts for the full contract. */
@@ -218,12 +222,12 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const state: CollectionInternalState<TData> = {
         syncState: undefined,
         localState: undefined,
-        inflightLocalState: undefined,
         isLoading: !lazy,
         isActive: !lazy,
         error: undefined,
         committedWrite: undefined,
         outstandingWrites: [],
+        unreportedWrites: [],
         writeError: undefined,
         viewBeforeRejection: undefined,
         displayOverrides: new Map(),
@@ -598,12 +602,25 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     }
 
     const handleWriteSuccess = (
-        payload: Record<string, TData>,
-        retriedError: Error | undefined
+        accepted: OutstandingWrite<Record<string, TData>>
     ) => {
+        const { payload, retriedError } = accepted
         // The server durably accepted this batch — record it for the
         // next snapshot's rebase to drop committed sentinels.
-        state.committedWrite = payload
+        if (payload !== null) state.committedWrite = payload
+
+        // See document.ts.
+        if (
+            state.syncState &&
+            state.viewBeforeRejection === undefined &&
+            getAwaitedWrite(state) === accepted &&
+            isDeepEqual(state.localState, state.syncState) &&
+            isDeepEqual(state.localState, accepted.predicted.after)
+        ) {
+            state.localState = undefined
+            settleWriteError()
+            notify()
+        }
         if (retriedError === undefined || !unsubscribeListener) return
 
         // The retry carried every pending edit, so an error from before it is
@@ -620,9 +637,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         rejected: OutstandingWrite<Record<string, TData>>,
         later: OutstandingWrite<Record<string, TData>>[]
     ) => {
-        // A newer batch may be the one in flight; leave its payload alone.
-        if (state.inflightLocalState === rejected.payload) {
-            state.inflightLocalState = undefined
+        // See document.ts.
+        if (state.unreportedWrites.at(-1) === rejected) {
+            state.unreportedWrites.pop()
         }
 
         // Take the rejected batch back out of the baseline and keep what the
@@ -666,11 +683,27 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         const syncState = state.syncState
 
         const localState = state.localState
-        const diff = getLocalEdits(syncState, localState)
+        let diff = getLocalEdits(syncState, localState)
+        const awaited = getAwaitedWrite(state)
+        if (awaited?.predicted.after) {
+            diff = mergeDiffs<FirestoreObject>(
+                diff,
+                computeDiff<FirestoreObject>(
+                    awaited.predicted.after,
+                    localState
+                )
+            )
+        }
 
-        if (isDeepEqual(localState, syncState)) {
+        if (
+            isDeepEqual(localState, syncState) &&
+            (awaited === undefined ||
+                isDeepEqual(localState, awaited.predicted.after))
+        ) {
             const view = state.viewBeforeRejection
             if (view === undefined) {
+                // See document.ts.
+                if (awaited && state.outstandingWrites.includes(awaited)) return
                 state.localState = undefined
                 settleWriteError()
                 notify()
@@ -686,15 +719,16 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // can recognize committed FieldValue sentinels and drop them. Captured
         // before the await because localState may be re-edited mid-flight.
         const committing = deepClone(state.localState)
-        state.inflightLocalState = committing
-        const submission: OutstandingWrite<Record<string, TData>> = {
-            base: syncState,
-            payload: committing,
-            replacesDocument: false,
-            reported: false,
-            retriedError: state.writeError,
-        }
-        state.outstandingWrites.push(submission)
+        const submission = trackWrite(
+            state,
+            {
+                payload: committing,
+                replacesDocument: false,
+                retriedError: state.writeError,
+            },
+            syncState,
+            applyCollectionWrite
+        )
 
         try {
             const batch = writeBatch(firestore)
@@ -712,10 +746,14 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                     (docDiff as { isEqual: (v: unknown) => boolean }).isEqual(deleteFieldSentinel)
                 ) {
                     batch.delete(docRef)
-                } else if (!(docId in syncState)) {
-                    // New document - use set to create it. The payload is the
-                    // whole document: docDiff can hold a deleteField(), which
-                    // set rejects, when a rejected creation lost a field.
+                } else if (
+                    !(docId in syncState) ||
+                    !(docId in (submission.base ?? {}))
+                ) {
+                    // New document, or one that the previous batch deletes -
+                    // use set to create it. The payload is the whole document:
+                    // docDiff can hold a deleteField(), which set rejects, when
+                    // a rejected creation lost a field.
                     batch.set(
                         docRef,
                         computeDiff<FirestoreObject>(
@@ -757,7 +795,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             return
         }
         settleOutstandingWrite(state.outstandingWrites, submission)
-        handleWriteSuccess(committing, submission.retriedError)
+        handleWriteSuccess(submission)
     }
 
     const handleSnapshot = (snapshotState: Record<string, TData>) => {
@@ -774,15 +812,24 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             snapshotState
         )
         state.syncState = newSyncState
-        for (const write of state.outstandingWrites) write.reported = true
 
-        const inflight = state.inflightLocalState
-        state.inflightLocalState = undefined
+        const newest = state.unreportedWrites.at(-1)
+        const submitted = newest?.predicted.after
+        const isOlderEcho = absorbOlderEcho(
+            state.unreportedWrites,
+            newSyncState,
+            applyCollectionWrite
+        )
+        if (!isOlderEcho) {
+            for (const write of state.outstandingWrites) write.reported = true
+            state.unreportedWrites = []
+        }
+
         // Capture and consume the last committed batch before the rebase: a
         // FieldValue sentinel present in this payload has landed on the server,
         // so the rebase must drop it rather than re-derive it (see below).
         const committed = state.committedWrite
-        state.committedWrite = undefined
+        if (!isOlderEcho) state.committedWrite = undefined
 
         // The rebase below runs on EVERY snapshot using `prevSync` as the
         // baseline, not only the one confirming an inflight write. Previously a
@@ -791,8 +838,12 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // recreated remotely-deleted docs (delete resurrection).
         if (currentLocal !== undefined && prevSync !== undefined) {
             // Field-level merge: re-derive the user's OWN edits relative to the
-            // baseline and re-apply only those over the new server truth.
-            const userEdits = getLocalEdits(prevSync, currentLocal)
+            // baseline and re-apply only those over the new server truth. While
+            // a newer batch's snapshot is still to come, that batch is the
+            // baseline instead — see document.ts.
+            const userEdits = isOlderEcho
+                ? {}
+                : getLocalEdits(prevSync, currentLocal)
             // Drop FieldValue sentinels we already committed: the server has
             // resolved them, so newSyncState is the truth. Without this a
             // sentinel never compares equal to its resolved value and would be
@@ -801,17 +852,20 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 userEdits as Record<string, unknown>,
                 committed as Record<string, unknown> | undefined
             )
+            const expected =
+                (isOlderEcho && newest?.predicted.after) || newSyncState
             let rebased = applyDiff(
-                newSyncState as FirestoreObject,
+                expected as FirestoreObject,
                 userEdits
             ) as Record<string, TData>
 
-            if (inflight !== undefined) {
+            if (submitted !== undefined) {
                 // Preserve edits made after sync(), including a return to the
                 // previous snapshot's value (absent from userEdits above).
+                // See document.ts.
                 rebased = applyDiff(
                     rebased,
-                    computeDiff(inflight, currentLocal)
+                    computeDiff(submitted, currentLocal)
                 )
             }
 
@@ -819,9 +873,13 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // but is gone from the server was deleted remotely → drop it and
             // any pending local edits to it, and never recreate it. This is
             // unconditional: classified against the baseline, not the rebased
-            // result, so a stale local copy can't resurrect a deleted doc.
+            // result, so a stale local copy can't resurrect a deleted doc. Only
+            // a doc that a newer batch of ours creates again is kept.
             const remotelyDeleted = Object.keys(prevSync).filter(
-                (docId) => !(docId in newSyncState) && docId in rebased
+                (docId) =>
+                    !(docId in newSyncState) &&
+                    !(docId in expected) &&
+                    docId in rebased
             )
             const withoutDeleted = remotelyDeleted.length
                 ? { ...rebased }
@@ -839,9 +897,10 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // If the rebase leaves nothing that differs from the server, the
             // edits are fully absorbed → drop localState so isSynced flips back
             // to true and no redundant write is queued.
-            state.localState = isDeepEqual(rebasedLocalState, newSyncState)
-                ? undefined
-                : rebasedLocalState
+            state.localState =
+                !isOlderEcho && isDeepEqual(rebasedLocalState, newSyncState)
+                    ? undefined
+                    : rebasedLocalState
         }
 
         // A snapshot supersedes any previous read error. A write error stays

@@ -3,6 +3,7 @@ import {
     Bytes,
     deleteField,
     GeoPoint,
+    increment,
     serverTimestamp,
     Timestamp,
     vector,
@@ -28,10 +29,45 @@ import {
     dropCommittedSentinels,
     freezeDeepInDevelopment,
     replaceEqualDeep,
+    showsChange,
     valuesEqualForNoOp,
 } from './diff'
 
 describe('diff utilities', () => {
+    describe('showsChange', () => {
+        const before = { a: 1, map: { x: 1 }, n: 0, at: null }
+
+        it.each([
+            ['a changed value', { a: 2 }, { ...before, a: 2 }, true],
+            ['an old value', { a: 2 }, before, false],
+            ['a nested value', { map: { x: 2 } }, { map: { x: 2 } }, true],
+            ['one of two values', { a: 2, map: { x: 2 } }, { a: 2 }, false],
+            ['a removed field', { a: deleteField() }, { n: 0 }, true],
+            ['a field not removed', { a: deleteField() }, before, false],
+            ['NaN', { a: NaN }, { a: NaN }, true],
+            ['no change', {}, before, false],
+        ])('%s', (_, diff, snapshot, expected) => {
+            expect(showsChange(snapshot, before, diff)).toBe(expected)
+        })
+
+        it('judges a transform or a Date by whether its field changed', () => {
+            const at = Timestamp.fromMillis(5)
+            for (const [diff, snapshot] of [
+                [{ n: increment(1) }, { ...before, n: 1 }],
+                [{ at: new Date(5) }, { ...before, at }],
+            ] as const) {
+                expect(showsChange(snapshot, before, diff)).toBe(true)
+                expect(showsChange(before, before, diff)).toBe(false)
+            }
+        })
+
+        it('ignores a transform when another field can be compared', () => {
+            const diff = { a: 2, at: serverTimestamp() }
+            expect(showsChange({ ...before, a: 2 }, before, diff)).toBe(true)
+            expect(showsChange({ ...before, at: 5 }, before, diff)).toBe(false)
+        })
+    })
+
     describe('isDeepEqual', () => {
         it('compares primitives', () => {
             expect(isDeepEqual(1, 1)).toBe(true)

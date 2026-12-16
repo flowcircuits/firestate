@@ -71,8 +71,9 @@ test harness live in `src/__tests__/`.
   update, delete, sync, conflict rebase.
 - `src/core/collection.ts` - collection subscription, add, update, remove,
   batched sync, lazy loading.
-- `src/core/outstanding-write.ts` - tracks unsettled writes and takes a rejected
-  one back out of the confirmed state.
+- `src/core/outstanding-write.ts` - tracks unsettled and not yet shown writes,
+  recognizes the echo of an older write, and takes a rejected write back out of
+  the confirmed state.
 - `src/core/shared-subscription.ts` - per-store, per-definition registry that
   ref-counts subscriptions keyed by `(path, doc id / query)` so every hook on
   the same resource shares one listener and one state. `readOnly` is a per-handle
@@ -219,7 +220,10 @@ Preserve these unless the task explicitly changes them.
   `localState = applyDiff(newSnapshot, computeDiff(baseline, localState))`, then
   the baseline advances. Untouched fields follow the server; the client's own
   edits survive; same-field concurrent edits stay last-write-wins (local edit
-  preserved and re-sent). Do not gate this rebase on `waitingForUpdate`.
+  preserved and re-sent). Do not gate this rebase on a write being in flight.
+- The echo of an older write must not absorb an edit made after a newer write.
+  While a newer write's snapshot is still to come, an edit equal to `syncState`
+  is unsaved. See "Document Subscriptions" in `docs/architecture.md`.
 - A rejected write stays available for an explicit retry, even after its
   optimistic echo: the edit stays in `localState`, `isSynced` is `false`, and
   `error` is set until the edit is saved or nothing is left to save. Snapshots
@@ -258,6 +262,8 @@ Add or update focused tests near the behavior being changed:
 - Structural sharing and dev-mode freezing (identity across edits, snapshots,
   and rebases): `src/__tests__/structural-sharing.test.ts`.
 - Rejected writes and retry: `src/__tests__/rejected-write.test.ts`.
+- Overlapping writes and late echoes: `src/__tests__/inflight-edit.test.ts` and
+  `src/__tests__/overlapping-writes.test.ts`.
 - Snapshot burst batching: `src/__tests__/snapshot-batching.test.ts`.
 - Undo behavior: `src/utils/undo.test.ts`.
 - Store/global sync behavior: `src/core/store.test.ts`.

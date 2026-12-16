@@ -21,7 +21,11 @@ import type {
 } from '../types'
 import type { FirestateStore } from './store'
 import {
+    absorbOlderEcho,
+    applyDocumentWrite,
+    getAwaitedWrite,
     settleOutstandingWrite,
+    trackWrite,
     withoutDocumentWrite,
     type OutstandingWrite,
 } from './outstanding-write'
@@ -90,8 +94,6 @@ interface DocumentInternalState<T extends FirestoreObject> {
     localState: T | null | undefined
     isLoading: boolean
     error: Error | undefined
-    waitingForUpdate: boolean
-    inflightLocalState: T | null | undefined
     /**
      * The payload of the last write the server durably accepted (set the
      * moment the write promise resolves, consumed by the next snapshot's
@@ -102,6 +104,12 @@ interface DocumentInternalState<T extends FirestoreObject> {
     committedWrite: T | null | undefined
     /** Writes whose promise has not settled, oldest first. */
     outstandingWrites: OutstandingWrite<T>[]
+    /**
+     * Writes no snapshot has shown yet, oldest first. A write can settle before
+     * its snapshot is delivered. The rebase measures newer edits against the
+     * last one.
+     */
+    unreportedWrites: OutstandingWrite<T>[]
     /**
      * Error of a rejected write whose edit is not saved yet: it is still in
      * `localState`, or a retry is outstanding. While it is set, snapshots
@@ -209,10 +217,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         localState: undefined,
         isLoading: true,
         error: undefined,
-        waitingForUpdate: false,
-        inflightLocalState: undefined,
         committedWrite: undefined,
         outstandingWrites: [],
+        unreportedWrites: [],
         writeError: undefined,
         viewBeforeRejection: undefined,
         isSetOperation: false,
@@ -525,16 +532,12 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         replacesDocument: boolean,
         write: () => Promise<void>
     ) => {
-        const submission: OutstandingWrite<TData> = {
-            base: state.syncState,
-            payload,
-            replacesDocument,
-            reported: false,
-            retriedError: state.writeError,
-        }
-        state.inflightLocalState = payload
-        state.waitingForUpdate = true
-        state.outstandingWrites.push(submission)
+        const submission = trackWrite(
+            state,
+            { payload, replacesDocument, retriedError: state.writeError },
+            state.syncState,
+            applyDocumentWrite
+        )
 
         try {
             await write()
@@ -548,18 +551,32 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             return
         }
         settleOutstandingWrite(state.outstandingWrites, submission)
-        handleWriteSuccess(payload, submission.retriedError)
+        handleWriteSuccess(submission)
     }
 
-    const handleWriteSuccess = (
-        payload: TData | null,
-        retriedError: Error | undefined
-    ) => {
+    const handleWriteSuccess = (accepted: OutstandingWrite<TData>) => {
+        const { payload, retriedError } = accepted
         // The server durably accepted this payload. Record it so the next
         // snapshot's rebase can recognize committed FieldValue sentinels
         // (serverTimestamp, increment, …) and drop them instead of
         // re-deriving and re-writing them forever.
         if (payload !== null) state.committedWrite = payload
+
+        // An edit that matched `syncState` was sent because a newer snapshot
+        // was expected. A write that changes nothing raises no snapshot, so
+        // settle the edit here.
+        if (
+            state.syncState &&
+            state.viewBeforeRejection === undefined &&
+            getAwaitedWrite(state) === accepted &&
+            isDeepEqual(state.localState, state.syncState) &&
+            isDeepEqual(state.localState, accepted.predicted.after)
+        ) {
+            state.localState = undefined
+            state.isSetOperation = false
+            settleWriteError()
+            notify()
+        }
         if (retriedError === undefined || !unsubscribeListener) return
 
         // The retry carried every pending edit, so an error from before it is
@@ -582,10 +599,10 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         rejected: OutstandingWrite<TData>,
         later: OutstandingWrite<TData>[]
     ) => {
-        // A newer write may be the one in flight; leave its payload alone.
-        if (state.inflightLocalState === rejected.payload) {
-            state.waitingForUpdate = false
-            state.inflightLocalState = undefined
+        // Newer edits are no longer measured against this payload. An older
+        // write stays, so that its snapshot is still recognized.
+        if (state.unreportedWrites.at(-1) === rejected) {
+            state.unreportedWrites.pop()
         }
 
         // The listener may already have shown this write, which absorbed the
@@ -640,13 +657,19 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // the path that an undo-of-pending-local takes: the inverse update
         // brings localState back to syncState, and we exit without a write.
         const view = state.viewBeforeRejection
+        const awaited = getAwaitedWrite(state)
         if (
             state.syncState &&
             isDeepEqual(state.localState, state.syncState) &&
-            (view === undefined || isDeepEqual(state.localState, view.data))
+            (view === undefined || isDeepEqual(state.localState, view.data)) &&
+            (awaited === undefined ||
+                isDeepEqual(state.localState, awaited.predicted.after))
         ) {
+            // The write in flight carries this edit. Keep it until then, or the
+            // snapshot of the write before that one would show in between.
+            if (awaited && state.outstandingWrites.includes(awaited)) return
             state.localState = undefined
-            state.inflightLocalState = undefined
+            state.unreportedWrites = []
             settleWriteError()
             notify()
             return
@@ -660,19 +683,28 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // A missing snapshot during this write must not mistake it for a
         // field edit and discard an intentional creation/restore.
         const isCreation = !state.syncState
-        const useSetDoc = state.isSetOperation || isCreation
+        const useSetDoc =
+            state.isSetOperation ||
+            isCreation ||
+            (awaited !== undefined && awaited.predicted.after === undefined)
 
         const localState = state.localState
-        const diff = state.syncState
+        let diff = state.syncState
             ? getLocalEdits(state.syncState, localState)
             : undefined
+        if (diff && awaited?.predicted.after) {
+            diff = mergeDiffs<TData>(
+                diff,
+                computeDiff(awaited.predicted.after, localState)
+            )
+        }
 
         // Snapshot exactly what we're committing so the next snapshot's rebase
         // can recognize committed FieldValue sentinels and drop them. It is
         // passed along, NOT read back from shared state after the await,
         // because Firestore fires a local-cache echo snapshot
         // (hasPendingWrites: true) before this write acks, and handleSnapshot
-        // clears state.inflightLocalState. Mirrors collection.ts.
+        // clears state.unreportedWrites. Mirrors collection.ts.
         await submit(deepClone(localState), useSetDoc, async () => {
             if (useSetDoc) {
                 // Full set / creation — use setDoc to create or completely
@@ -698,6 +730,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
 
     const markWritesReported = () => {
         for (const write of state.outstandingWrites) write.reported = true
+        state.unreportedWrites = []
     }
 
     // A snapshot supersedes any previous read error. A write error stays until
@@ -722,27 +755,47 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             snapshotData
         )
         state.syncState = newSyncData
-        markWritesReported()
+
+        const newest = state.unreportedWrites.at(-1)
+        const submitted = newest?.predicted.after
+        const isOlderEcho = absorbOlderEcho(
+            state.unreportedWrites,
+            newSyncData,
+            applyDocumentWrite
+        )
+        if (!isOlderEcho) markWritesReported()
 
         // The rebase below runs on EVERY snapshot, using `prevSync` as the
         // baseline, regardless of whether one of our own writes happened to be
         // in flight. This is the fix for the collaborator-clobber class of bugs
-        // — previously the rebase only ran inside the `waitingForUpdate`
-        // window, so a snapshot from another client left `localState` sitting
-        // on a stale base.
-        const inflight = state.inflightLocalState
-        state.waitingForUpdate = false
-        state.inflightLocalState = undefined
+        // — previously the rebase only ran while a write was in flight, so a
+        // snapshot from another client left `localState` sitting on a stale
+        // base.
+        //
         // Capture and consume the last committed write before the rebase: a
         // FieldValue sentinel present in this payload has landed on the server,
         // so the rebase must drop it rather than re-derive it (see below).
         const committed = state.committedWrite
-        state.committedWrite = undefined
+        if (!isOlderEcho) state.committedWrite = undefined
 
         if (currentLocal === null) {
             // Pending delete — our delete intent is the latest word. The doc
             // is still present on the server here; preserve the tombstone so
             // the next sync issues deleteDoc.
+        } else if (isOlderEcho) {
+            // A newer write's snapshot is still to come. Keep that write and
+            // the edits made after it, even if they now match the server: the
+            // newer snapshot would otherwise replace them.
+            const baseline = submitted ?? prevSync
+            if (currentLocal !== undefined && baseline !== undefined) {
+                state.localState = replaceEqualDeep(
+                    currentLocal,
+                    applyDiff(
+                        newest?.predicted.after ?? newSyncData,
+                        computeDiff(baseline, currentLocal)
+                    )
+                )
+            }
         } else if (currentLocal !== undefined && prevSync !== undefined) {
             // Field-level merge (Bug 1 fix). Re-derive the user's OWN edits
             // relative to the baseline, then re-apply only those over the new
@@ -760,13 +813,13 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 committed as Record<string, unknown> | null | undefined
             )
             let rebasedLocalState = applyDiff(newSyncData, userEdits)
-            if (inflight != null) {
-                // Edits made after sync() must also be measured against the
-                // submitted payload. A return to prevSync is invisible in
+            if (submitted !== undefined) {
+                // Edits made after sync() must also be measured against what
+                // the newest write shows. A return to prevSync is invisible in
                 // userEdits, but must still override this write's echo.
                 rebasedLocalState = applyDiff(
                     rebasedLocalState,
-                    computeDiff(inflight, currentLocal)
+                    computeDiff(submitted, currentLocal)
                 )
             }
             // If the rebase leaves nothing that differs from the server, the
@@ -830,10 +883,6 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }
         settleRejectionAfterSnapshot()
 
-        if (state.waitingForUpdate) {
-            state.waitingForUpdate = false
-            state.inflightLocalState = undefined
-        }
         if (minLoadTimeElapsed) {
             state.isLoading = false
         }
