@@ -197,6 +197,39 @@ describe.each([
         expect(t.sub.getState().isSynced).toBe(false)
     })
 
+    it.each(['before', 'after'])(
+        'sends an increment once when sync() runs between the echoes %s it is saved',
+        async (timing) => {
+            const t = await start({ f: 'B' }, { g: increment(1) })
+            const resolve = async () => {
+                h.resolveNextCommit()
+                h.resolveNextCommit()
+                await flush()
+            }
+            if (timing === 'after') await resolve()
+            t.snapshot(B)
+            await t.sub.sync()
+            expect(h.commitCount()).toBe(2)
+
+            // A newer edit is sent without the increment.
+            t.update({ f: 'C' })
+            void t.sub.sync()
+            await flush()
+            expect(t.written()).toEqual([new FieldPath('f'), 'C'])
+
+            if (timing === 'before') await resolve()
+            t.snapshot({ f: 'B', g: 1 })
+            expect(t.data()).toEqual({ f: 'C', g: 1 })
+            t.snapshot({ f: 'C', g: 1 })
+            h.resolveNextCommit()
+            await flush()
+            expect(t.data()).toEqual({ f: 'C', g: 1 })
+            expect(t.sub.getState().isSynced).toBe(true)
+            await t.sub.sync()
+            expect(h.commitCount()).toBe(3)
+        }
+    )
+
     it('is synced after both echoes when nothing was undone', async () => {
         const t = await start({ f: 'B' }, { f: 'C' })
         t.snapshot(B)

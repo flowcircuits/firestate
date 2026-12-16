@@ -323,7 +323,7 @@ snapshot has shown yet (`unreportedWrites`), each with the view it should
 produce. When a snapshot shows an older write but not the newest one, Firestate
 keeps the local edit dirty, moves the remaining writes onto that snapshot, and
 waits for the echo of C. `sync()` in between sends the undo, although it equals
-`syncState`. A snapshot that matches no older write is treated as the newest
+`syncState`, but does not send a transform such as `increment` again. A snapshot that matches no older write is treated as the newest
 one's, so a write that raises no snapshot cannot hold an edit for long.
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved

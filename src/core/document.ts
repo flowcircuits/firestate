@@ -26,6 +26,7 @@ import {
     getAwaitedWrite,
     settleOutstandingWrite,
     trackWrite,
+    withEditsSinceAwaited,
     withoutDocumentWrite,
     type OutstandingWrite,
 } from './outstanding-write'
@@ -39,6 +40,7 @@ import {
     dropCommittedSentinels,
     freezeDeepInDevelopment,
     isDeepEqual,
+    isDiffEmpty,
     mergeDiffs,
     observableStateChanged,
     reconcileDisplayOverrides,
@@ -663,11 +665,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             isDeepEqual(state.localState, state.syncState) &&
             (view === undefined || isDeepEqual(state.localState, view.data)) &&
             (awaited === undefined ||
-                isDeepEqual(state.localState, awaited.predicted.after))
+                (!state.outstandingWrites.includes(awaited) &&
+                    isDeepEqual(state.localState, awaited.predicted.after)))
         ) {
-            // The write in flight carries this edit. Keep it until then, or the
-            // snapshot of the write before that one would show in between.
-            if (awaited && state.outstandingWrites.includes(awaited)) return
             state.localState = undefined
             state.unreportedWrites = []
             settleWriteError()
@@ -689,15 +689,16 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             (awaited !== undefined && awaited.predicted.after === undefined)
 
         const localState = state.localState
-        let diff = state.syncState
-            ? getLocalEdits(state.syncState, localState)
+        const diff = state.syncState
+            ? withEditsSinceAwaited(
+                  getLocalEdits(state.syncState, localState),
+                  localState,
+                  awaited
+              )
             : undefined
-        if (diff && awaited?.predicted.after) {
-            diff = mergeDiffs<TData>(
-                diff,
-                computeDiff(awaited.predicted.after, localState)
-            )
-        }
+        // The awaited write already carries every edit. Keep them until its
+        // snapshot arrives, or the snapshot of an older write would show first.
+        if (awaited && !useSetDoc && diff && isDiffEmpty(diff)) return
 
         // Snapshot exactly what we're committing so the next snapshot's rebase
         // can recognize committed FieldValue sentinels and drop them. It is

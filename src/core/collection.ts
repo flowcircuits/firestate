@@ -28,6 +28,7 @@ import {
     getAwaitedWrite,
     settleOutstandingWrite,
     trackWrite,
+    withEditsSinceAwaited,
     withoutCollectionWrite,
     type OutstandingWrite,
 } from './outstanding-write'
@@ -683,27 +684,19 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         const syncState = state.syncState
 
         const localState = state.localState
-        let diff = getLocalEdits(syncState, localState)
         const awaited = getAwaitedWrite(state)
-        if (awaited?.predicted.after) {
-            diff = mergeDiffs<FirestoreObject>(
-                diff,
-                computeDiff<FirestoreObject>(
-                    awaited.predicted.after,
-                    localState
-                )
-            )
-        }
+        const diff: Record<string, unknown> = withEditsSinceAwaited<
+            Record<string, TData>
+        >(getLocalEdits(syncState, localState), localState, awaited)
 
         if (
             isDeepEqual(localState, syncState) &&
             (awaited === undefined ||
-                isDeepEqual(localState, awaited.predicted.after))
+                (!state.outstandingWrites.includes(awaited) &&
+                    isDeepEqual(localState, awaited.predicted.after)))
         ) {
             const view = state.viewBeforeRejection
             if (view === undefined) {
-                // See document.ts.
-                if (awaited && state.outstandingWrites.includes(awaited)) return
                 state.localState = undefined
                 settleWriteError()
                 notify()
@@ -714,6 +707,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 return
             }
         }
+
+        // See document.ts.
+        if (awaited && isDiffEmpty(diff)) return
 
         // Snapshot exactly what we're committing so the next snapshot's rebase
         // can recognize committed FieldValue sentinels and drop them. Captured

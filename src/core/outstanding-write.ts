@@ -3,6 +3,7 @@ import type { DeepPartial, FirestoreObject } from '../types'
 import {
     applyDiff,
     computeDiff,
+    dropCommittedSentinels,
     isDiffEmpty,
     mergeDiffs,
     revertChange,
@@ -71,6 +72,22 @@ export const getAwaitedWrite = <T>({
 }: WriteLists<T>): OutstandingWrite<T> | undefined => {
     const newest = unreportedWrites.at(-1)
     return newest?.isAwaited ? newest : undefined
+}
+
+/**
+ * Extend `edits`, measured against `syncState`, with the edits made after the
+ * `awaited` write. That write already carries its transform sentinels, and
+ * sending an `increment` again would apply it twice, so leave those out.
+ */
+export const withEditsSinceAwaited = <T extends FirestoreObject>(
+    edits: WithFieldValue<DeepPartial<T>>,
+    local: T,
+    awaited: OutstandingWrite<T> | undefined
+): WithFieldValue<DeepPartial<T>> => {
+    const view = awaited?.predicted.after
+    if (view === undefined) return edits
+    dropCommittedSentinels(edits as Record<string, unknown>, view)
+    return mergeDiffs<T>(edits, computeDiff(view, local))
 }
 
 /** Record a write that is about to be submitted from `syncState`. */
