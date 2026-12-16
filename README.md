@@ -695,7 +695,7 @@ const {
     delete: del, // Delete the document
     isLoaded, // Whether the initial snapshot has arrived (ready to render)
     sync, // Force sync immediately
-    error, // Error from listener, if any
+    error, // Listener error or rejected write, if any
     ref, // Firestore DocumentReference
 } = useDocument({
     definition: projectDoc,
@@ -726,7 +726,7 @@ const {
     isActive, // Whether subscription is active (for lazy collections)
     load, // Activate a lazy subscription
     sync, // Force sync immediately
-    error, // Error from listener, if any
+    error, // Listener error or rejected write, if any
     ref, // Firestore CollectionReference
 } = useCollection({
     definition: spacesCollection,
@@ -1181,6 +1181,27 @@ if (project.error) {
     return <ErrorDisplay error={project.error} />
 }
 ```
+
+#### Retrying a rejected write
+
+When Firestore rejects a write (for example with `permission-denied`), the edit
+stays in `data`, `error` holds the rejection, and `isSynced` is `false`.
+Firestate does not retry on its own. Call `sync()` to send the edit again:
+
+```typescript
+if (project.error) {
+    return <button onClick={() => project.sync()}>Save failed. Retry</button>
+}
+```
+
+A newer edit also sends the rejected one again, because each write carries all
+pending edits. The error clears when the edit is saved, or when nothing is left
+to save: for example after the user changes the value back, or after another
+client deletes the document. `error` also reports listener errors, and `sync()`
+does not restart a listener.
+
+`isSaving` from the sync status hooks is `!isSynced`, so it stays `true` for a
+rejected edit. Read `error` as well before you show a "Saving…" indicator.
 
 ### Disabling Autosave
 
