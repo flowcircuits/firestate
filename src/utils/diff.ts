@@ -300,6 +300,31 @@ export const dropCommittedSentinels = (
 }
 
 /**
+ * Return `diff` without the transform sentinels that `sent` already carries.
+ * They are compared by identity: each `serverTimestamp()` or `increment()` call
+ * makes a new object, so a transform requested again in a later edit stays.
+ *
+ * @internal
+ */
+export const omitSentTransforms = (
+    diff: Record<string, unknown>,
+    sent: Record<string, unknown>
+): Record<string, unknown> => {
+    const result: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(diff)) {
+        const sentValue = sent[key]
+        if (value instanceof FieldValue && value === sentValue) continue
+        if (isPlainObject(value) && isPlainObject(sentValue)) {
+            const nested = omitSentTransforms(value, sentValue)
+            if (!isDiffEmpty(nested)) result[key] = nested
+        } else {
+            result[key] = value
+        }
+    }
+    return result
+}
+
+/**
  * Whether `snapshot` shows `diff`, a change to `before`.
  *
  * Firestore stores a transform sentinel or a `Date` as another value, so those

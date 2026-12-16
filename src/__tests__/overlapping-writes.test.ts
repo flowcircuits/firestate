@@ -9,7 +9,7 @@ vi.mock('firebase/firestore', async () => {
     return buildFirestoreMock(actual as unknown as Record<string, unknown>)
 })
 
-import { FieldPath, increment } from 'firebase/firestore'
+import { FieldPath, increment, serverTimestamp } from 'firebase/firestore'
 import { createHarness, type Harness } from './test-harness'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
@@ -227,6 +227,21 @@ describe.each([
             expect(t.sub.getState().isSynced).toBe(true)
             await t.sub.sync()
             expect(h.commitCount()).toBe(3)
+        }
+    )
+
+    it.each(['before', 'after'])(
+        'sends a timestamp that an edit %s the older echo requests again',
+        async (timing) => {
+            const t = await start({ f: 'B' }, { g: serverTimestamp() })
+            const requested = serverTimestamp()
+            if (timing === 'after') t.snapshot(B)
+            t.update({ f: 'C', g: requested })
+            if (timing === 'before') t.snapshot(B)
+            void t.sub.sync()
+            await flush()
+            expect(t.written()).toHaveLength(4)
+            expect(t.written()).toContain(requested)
         }
     )
 
