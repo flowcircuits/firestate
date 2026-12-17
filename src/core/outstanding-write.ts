@@ -3,16 +3,17 @@ import type { DeepPartial, FirestoreObject } from '../types'
 import {
     applyDiff,
     computeDiff,
+    isDeepEqual,
     isDiffEmpty,
     mergeDiffs,
-    omitSentTransforms,
     revertChange,
     showsChange,
+    withSharedTransforms,
 } from '../utils/diff'
 
-/** A write sends the change from `base` to `payload`. */
+/** A write changes `base` to `payload`. */
 interface WriteChange<T> {
-    /** The state it was measured against; `undefined` is a missing document. */
+    /** The state a rejection goes back to; `undefined` is a missing document. */
     base: T | undefined
     /** The submitted local state; `null` is a delete. */
     payload: T | null
@@ -21,79 +22,132 @@ interface WriteChange<T> {
 }
 
 /**
- * One write handed to Firestore whose promise has not settled. For a
- * collection, `T` is the whole `Record` of documents.
+ * One write handed to Firestore. For a collection, `T` is the whole `Record` of
+ * documents.
  *
  * Firestore shows a write to the listener before the server accepts it, so
  * `syncState` can hold data that the server later rejects. This record keeps
  * what is needed to take that data back out.
+ *
+ * Firestore raises one snapshot for each change of the listener's view, in
+ * order, but delivers it later. More writes, and the result of this one, can
+ * come first, so the record also keeps what is needed to recognize a late
+ * snapshot.
  */
 export interface OutstandingWrite<T> extends WriteChange<T> {
     /** Whether a snapshot has shown this write. */
     reported: boolean
     /**
      * What the listener shows before and after this write (`undefined` is a
-     * missing document). Unlike `base` and `payload`, this includes the older
-     * writes the listener has not shown yet, and follows their snapshots.
+     * missing document), on top of the older writes it has not shown yet.
      */
     predicted: { before: T | undefined; after: T | undefined }
     /**
-     * Whether the last snapshot showed an older write but not this one. The
-     * snapshot of this write is then still to come, so `syncState` is behind
-     * and an edit equal to it is not saved.
+     * Writes rejected after this one was submitted and before it was shown. The
+     * snapshot of this write still shows them; a rollback snapshot follows it.
      */
-    isAwaited: boolean
+    rejections: Rejection<T>[]
     /** The earlier write error this write retries, if any. */
     retriedError: Error | undefined
 }
 
-type Replay<T extends FirestoreObject> = (
-    view: T | undefined,
-    write: WriteChange<T>
-) => T | undefined
+interface Rejection<T> {
+    rejected: OutstandingWrite<T>
+    /** The unsettled writes submitted after it, oldest first. */
+    later: OutstandingWrite<T>[]
+    error: Error
+}
 
 /** The writes of one subscription, oldest first. */
 interface WriteLists<T> {
     /** Writes whose promise has not settled. */
     outstandingWrites: OutstandingWrite<T>[]
-    /**
-     * Writes no snapshot has shown yet. A write can settle before its snapshot
-     * is delivered.
-     */
+    /** Writes whose snapshot is still to come. */
     unreportedWrites: OutstandingWrite<T>[]
 }
 
-/**
- * The newest write, when the last snapshot showed only an older one. Its own
- * snapshot will replace `syncState`, so edits also count against it.
- */
-export const getAwaitedWrite = <T>({
-    unreportedWrites,
-}: WriteLists<T>): OutstandingWrite<T> | undefined => {
-    const newest = unreportedWrites.at(-1)
-    return newest?.isAwaited ? newest : undefined
+/** How a document or a collection view changes with a write. */
+interface WriteOperations<T> {
+    /** The view the listener shows once `write` is applied to `view`. */
+    apply: (view: T | undefined, write: WriteChange<T>) => T | undefined
+    /**
+     * The view the listener shows after Firestore rolls back `rejected`: undo
+     * that write, then put back each `later` write. With `onlyShown`, leave each
+     * path alone where `view` does not show the rejected value.
+     */
+    rollBack: (
+        view: T | undefined,
+        rejected: WriteChange<T>,
+        later: ReadonlyArray<WriteChange<T>>,
+        onlyShown?: boolean
+    ) => T | undefined
 }
 
 /**
- * Extend `edits`, measured against `syncState`, with the edits made after the
- * `awaited` write. Leave out the transforms that write already carries: sending
- * an `increment` again would apply it twice.
+ * Take the writes rejected before the snapshot of `write` was delivered out of
+ * `view`, which shows that write.
  */
-export const withEditsSinceAwaited = <T extends FirestoreObject>(
-    edits: WithFieldValue<DeepPartial<T>>,
-    local: T,
-    awaited: OutstandingWrite<T> | undefined
-): WithFieldValue<DeepPartial<T>> => {
-    const view = awaited?.predicted.after
-    if (view === undefined) return edits
-    const unsent = omitSentTransforms(edits as Record<string, unknown>, view)
-    return mergeDiffs<T>(
-        unsent as WithFieldValue<DeepPartial<T>>,
-        computeDiff(view, local)
+export const withoutRejections = <T>(
+    view: T | undefined,
+    write: OutstandingWrite<T>,
+    { rollBack }: WriteOperations<T>,
+    rejections = write.rejections
+): T | undefined => {
+    const rejected = new Set(rejections.map((rejection) => rejection.rejected))
+    return rejections.reduceRight<T | undefined>(
+        (current, rejection) =>
+            rollBack(
+                current,
+                rejection.rejected,
+                rejection.later
+                    .slice(0, rejection.later.indexOf(write) + 1)
+                    .filter((later) => !rejected.has(later)),
+                true
+            ),
+        view
     )
 }
 
-/** Record a write that is about to be submitted from `syncState`. */
+/**
+ * The view the listener ends on once it has shown every write so far. `current`
+ * is what it shows now. While the result differs from `syncState`, an edit that
+ * only equals `syncState` is not saved.
+ */
+export const getExpectedView = <T>(
+    { unreportedWrites }: WriteLists<T>,
+    current: T | undefined,
+    operations: WriteOperations<T>
+): T | undefined => {
+    const newest = unreportedWrites.at(-1)
+    return newest
+        ? withoutRejections(newest.predicted.after, newest, operations)
+        : current
+}
+
+/**
+ * What the edits in `local` are measured against for the next write:
+ * `syncState`, or `expected` on each path where it differs from `local`. The
+ * result also has the transforms that `expected` already carries, because
+ * sending an `increment` again applies it twice.
+ */
+export const getWriteBase = <T extends FirestoreObject>(
+    syncState: T,
+    expected: T | undefined,
+    local: T
+): T => {
+    if (expected === undefined || expected === syncState) return syncState
+    const diff = computeDiff(local, expected)
+    return withSharedTransforms(
+        applyDiff(syncState, diff as WithFieldValue<DeepPartial<T>>),
+        expected,
+        local
+    )
+}
+
+/**
+ * Record a write that is about to be submitted from `syncState`. `expected` is
+ * the result of {@link getExpectedView}.
+ */
 export const trackWrite = <T extends FirestoreObject>(
     lists: WriteLists<T>,
     write: Pick<
@@ -101,85 +155,26 @@ export const trackWrite = <T extends FirestoreObject>(
         'payload' | 'replacesDocument' | 'retriedError'
     >,
     syncState: T | undefined,
-    replay: Replay<T>
+    expected: T | undefined,
+    operations: WriteOperations<T>
 ): OutstandingWrite<T> => {
-    const awaited = getAwaitedWrite(lists)
-    // The snapshot of a settled write has been delivered, if it had one.
-    lists.unreportedWrites = lists.unreportedWrites.filter(
-        (older) => older === awaited || lists.outstandingWrites.includes(older)
-    )
-    const newest = lists.unreportedWrites.at(-1)
-    const before = newest ? newest.predicted.after : syncState
-    const base = awaited ? before : syncState
+    const base =
+        syncState && write.payload
+            ? expected && getWriteBase(syncState, expected, write.payload)
+            : syncState
     const tracked: OutstandingWrite<T> = {
         ...write,
         base,
         reported: false,
-        predicted: { before, after: replay(before, { ...write, base }) },
-        isAwaited: awaited !== undefined,
+        predicted: {
+            before: expected,
+            after: operations.apply(expected, { ...write, base }),
+        },
+        rejections: [],
     }
     lists.unreportedWrites.push(tracked)
     lists.outstandingWrites.push(tracked)
     return tracked
-}
-
-/**
- * The index of the write that raised `snapshot`, or -1 when no write matches.
- * Snapshots arrive in submission order, so this is the first write the snapshot
- * shows. One snapshot can also show the writes right after it.
- */
-const findReportedWrite = <T extends FirestoreObject>(
-    unreported: ReadonlyArray<OutstandingWrite<T>>,
-    snapshot: T
-): number => {
-    let found = -1
-    // Every path the writes so far changed, with its latest value.
-    let total: Record<string, unknown> = {}
-
-    for (const [index, { predicted }] of unreported.entries()) {
-        const before: FirestoreObject = predicted.before ?? {}
-        let isShown = false
-        if (predicted.after === undefined) {
-            total = {}
-        } else {
-            const added = computeDiff<FirestoreObject>(before, predicted.after)
-            total = mergeDiffs(total, added)
-            // A write that adds nothing raises no snapshot of its own.
-            isShown = isDiffEmpty(added)
-                ? found !== -1
-                : showsChange(snapshot, before, added) &&
-                  showsChange(snapshot, before, total)
-        }
-        if (isShown) found = index
-        else if (found !== -1) break
-    }
-    return found
-}
-
-/**
- * Handle a snapshot that shows one of the `unreported` writes (oldest first)
- * but not the newest one: it was queued before the newest write was made.
- * Remove the writes it shows, predict the others on top of it, and return
- * `true`. For any other snapshot, change nothing and return `false`.
- */
-export const absorbOlderEcho = <T extends FirestoreObject>(
-    unreported: OutstandingWrite<T>[],
-    snapshot: T,
-    replay: Replay<T>
-): boolean => {
-    if (unreported.length < 2) return false
-    const index = findReportedWrite(unreported, snapshot)
-    if (index === -1 || index === unreported.length - 1) return false
-
-    for (const write of unreported.splice(0, index + 1)) write.reported = true
-    let before: T | undefined = snapshot
-    for (const write of unreported) {
-        const after = replay(before, write)
-        write.predicted = { before, after }
-        write.isAwaited = true
-        before = after
-    }
-    return true
 }
 
 /** Remove a settled write from `writes` and return the writes made after it. */
@@ -192,8 +187,138 @@ export const settleOutstandingWrite = <T>(
     return writes.slice(index)
 }
 
-/** The document the listener shows once `write` is applied to `view`. */
-export const applyDocumentWrite = <T extends FirestoreObject>(
+/**
+ * Stop waiting for the snapshot of a settled write, then call `onExpired`.
+ * Firestore schedules the snapshot of a write with a zero timeout before the
+ * write settles, so a later zero timeout runs after its delivery. A write that
+ * is still unreported then changed nothing the listener can see.
+ */
+export const expireUnreportedWrite = <T>(
+    lists: WriteLists<T>,
+    settled: OutstandingWrite<T>,
+    onExpired: () => void
+): void => {
+    if (!lists.unreportedWrites.includes(settled)) return
+    setTimeout(() => {
+        const index = lists.unreportedWrites.indexOf(settled)
+        if (index === -1) return
+        lists.unreportedWrites.splice(index, 1)
+        onExpired()
+    }, 0)
+}
+
+/**
+ * Record a rejection on the unreported writes whose snapshot still shows the
+ * rejected write: that write itself and the writes submitted after it.
+ */
+export const noteRejection = <T>(
+    { unreportedWrites }: WriteLists<T>,
+    rejection: Rejection<T>
+): void => {
+    const index = unreportedWrites.indexOf(rejection.rejected)
+    for (const write of unreportedWrites.slice(Math.max(index, 0))) {
+        write.rejections.push(rejection)
+    }
+}
+
+/** The rejections Firestore rolled back before `next` was submitted. */
+const rejectionsBetween = <T>(
+    write: OutstandingWrite<T>,
+    next: OutstandingWrite<T>
+): Rejection<T>[] =>
+    write.rejections.filter((rejection) => !next.rejections.includes(rejection))
+
+const showsPayload = <T extends FirestoreObject>(
+    snapshot: T,
+    { base, payload }: WriteChange<T>
+): boolean => {
+    const before: FirestoreObject = base ?? {}
+    return (
+        payload !== null &&
+        showsChange(
+            snapshot,
+            before,
+            computeDiff<FirestoreObject>(before, payload)
+        )
+    )
+}
+
+/**
+ * How many of the `unreported` writes `snapshot` shows. Snapshots arrive in
+ * submission order, so a snapshot that does not show the first write shows none
+ * of them. It can show several, because some writes add nothing new.
+ */
+const countShownWrites = <T extends FirestoreObject>(
+    unreported: ReadonlyArray<OutstandingWrite<T>>,
+    snapshot: T
+): number => {
+    let count = 0
+    // Every path the writes so far changed, with its latest value.
+    let total: Record<string, unknown> = {}
+
+    for (const write of unreported) {
+        const { before = {}, after } = write.predicted
+        if (after === undefined) break
+        const previous = unreported[count - 1]
+        // After a rollback in between, no snapshot shows both writes.
+        if (previous && rejectionsBetween(previous, write).length > 0) break
+
+        const added = computeDiff<FirestoreObject>(before, after)
+        total = mergeDiffs(total, added)
+        // A write that adds nothing raises no snapshot of its own, so any
+        // snapshot with its values shows it.
+        const isShown = isDiffEmpty(added)
+            ? count > 0 || showsPayload(snapshot, write)
+            : showsChange(snapshot, before, added) &&
+              showsChange(snapshot, before, total)
+        if (!isShown) break
+        count++
+    }
+    return count
+}
+
+/**
+ * Match `snapshot` with the unreported write that raised it.
+ *
+ * Remove the writes the snapshot shows and predict the others on top of it.
+ * `isBehind` is whether one of those others still changes the view. A snapshot
+ * that shows none of them is another client's change or a rollback. A write that
+ * raises no snapshot leaves the list in `expireUnreportedWrite`.
+ */
+export const matchSnapshot = <T extends FirestoreObject>(
+    { unreportedWrites: unreported }: WriteLists<T>,
+    snapshot: T,
+    operations: WriteOperations<T>
+): { isBehind: boolean; shown: OutstandingWrite<T> | undefined } => {
+    const shownWrites = unreported.splice(
+        0,
+        countShownWrites(unreported, snapshot)
+    )
+    for (const write of shownWrites) write.reported = true
+    const shown = shownWrites.at(-1)
+
+    let view: T | undefined = snapshot
+    let previous = shown
+    for (const write of unreported) {
+        const before = previous
+            ? withoutRejections(
+                  view,
+                  previous,
+                  operations,
+                  rejectionsBetween(previous, write)
+              )
+            : view
+        view = operations.apply(before, write)
+        write.predicted = { before, after: view }
+        previous = write
+    }
+    const isBehind = unreported.some(
+        ({ predicted }) => !isDeepEqual(predicted.before, predicted.after)
+    )
+    return { isBehind, shown }
+}
+
+const applyDocumentWrite = <T extends FirestoreObject>(
     view: T | undefined,
     { base, payload, replacesDocument }: WriteChange<T>
 ): T | undefined => {
@@ -209,77 +334,70 @@ export const applyDocumentWrite = <T extends FirestoreObject>(
     )
 }
 
-/** {@link applyDocumentWrite} for each document of a batch. */
-export const applyCollectionWrite = <T extends FirestoreObject>(
-    view: Record<string, T> | undefined,
-    write: WriteChange<Record<string, T>>
-): Record<string, T> => {
-    const result = { ...view }
-    for (const id of changedIds(write)) {
-        const document = applyDocumentWrite(
-            view?.[id],
-            documentWrite(write, id)
-        )
-        if (document === undefined) delete result[id]
-        else result[id] = document
-    }
-    return result
-}
-
-const revertWrite = <T extends FirestoreObject>(
+const revertDocumentWrite = <T extends FirestoreObject>(
     view: T | undefined,
-    { base, payload }: WriteChange<T>
+    { base, payload }: WriteChange<T>,
+    onlyShown: boolean
 ): T | undefined => {
     if (base === undefined) return undefined
     if (payload === null) return view ?? base
     // No view means the document was deleted after this write. Deletes win.
-    return view && revertChange(view, base, payload)
+    return view && revertChange(view, base, payload, onlyShown)
 }
 
-/**
- * Predict the document the listener shows after Firestore rolls back
- * `rejected`: undo that write, then put back each `later` write the listener
- * already reported.
- */
-export const withoutDocumentWrite = <T extends FirestoreObject>(
-    view: T | undefined,
-    rejected: OutstandingWrite<T>,
-    later: ReadonlyArray<OutstandingWrite<T>>
-): T | undefined =>
-    withoutChange(
-        view,
-        rejected,
-        later.filter((write) => write.reported)
-    )
-
-const withoutChange = <T extends FirestoreObject>(
+const rollBackDocumentWrite = <T extends FirestoreObject>(
     view: T | undefined,
     rejected: WriteChange<T>,
-    later: ReadonlyArray<WriteChange<T>>
+    later: ReadonlyArray<WriteChange<T>>,
+    onlyShown = false
 ): T | undefined =>
-    later.reduce(applyDocumentWrite, revertWrite(view, rejected))
+    later.reduce(
+        applyDocumentWrite,
+        revertDocumentWrite(view, rejected, onlyShown)
+    )
 
-/** {@link withoutDocumentWrite} for each document of a rejected batch. */
-export const withoutCollectionWrite = <T extends FirestoreObject>(
-    view: Record<string, T>,
-    rejected: OutstandingWrite<Record<string, T>>,
-    later: ReadonlyArray<OutstandingWrite<Record<string, T>>>
-): Record<string, T> => {
-    const result = { ...view }
-    for (const id of changedIds(rejected)) {
-        const document = withoutChange(
-            view[id],
-            documentWrite(rejected, id),
-            later
-                .filter(
-                    (write) => write.reported && changedIds(write).includes(id)
-                )
-                .map((write) => documentWrite(write, id))
-        )
-        if (document === undefined) delete result[id]
-        else result[id] = document
+/** The operations of a document subscription. */
+export const documentOperations = <
+    T extends FirestoreObject,
+>(): WriteOperations<T> => ({
+    apply: applyDocumentWrite,
+    rollBack: rollBackDocumentWrite,
+})
+
+/** The operations of a collection subscription: those of each document. */
+export const collectionOperations = <
+    T extends FirestoreObject,
+>(): WriteOperations<Record<string, T>> => {
+    const forEachChangedDocument = (
+        view: Record<string, T> | undefined,
+        write: WriteChange<Record<string, T>>,
+        change: (document: T | undefined, id: string) => T | undefined
+    ) => {
+        const result = { ...view }
+        for (const id of changedIds(write)) {
+            const document = change(view?.[id], id)
+            if (document === undefined) delete result[id]
+            else result[id] = document
+        }
+        return result
     }
-    return result
+    return {
+        apply: (view, write) =>
+            forEachChangedDocument(view, write, (document, id) =>
+                applyDocumentWrite(document, documentWrite(write, id))
+            ),
+        rollBack: (view, rejected, later, onlyShown) =>
+            forEachChangedDocument(view, rejected, (document, id) =>
+                rollBackDocumentWrite(
+                    document,
+                    documentWrite(rejected, id),
+                    later
+                        .filter((write) => changedIds(write).includes(id))
+                        .map((write) => documentWrite(write, id)),
+                    onlyShown
+                )
+            ),
+    }
 }
 
 const changedIds = <T extends FirestoreObject>({

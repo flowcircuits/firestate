@@ -34,6 +34,9 @@ const flush = async () => {
     for (let i = 0; i < 5; i++) await h.flushMicrotasks()
 }
 
+/** Run a zero timeout, after which Firestore has delivered any snapshot. */
+const nextTask = () => new Promise((resolve) => setTimeout(resolve))
+
 const onPushUndo = (
     undo: () => void,
     redo: () => void,
@@ -279,6 +282,7 @@ describe.each([
         await flush()
         while (h.pendingCommits().length) h.resolveNextCommit()
         await flush()
+        await nextTask()
         expect(t.data()).toEqual(B)
         expect(t.sub.getState().isSynced).toBe(true)
 
@@ -497,6 +501,10 @@ describe('collection batches on different documents', () => {
 
         h.fireCollectionSnapshot({ X: B })
         expect(Object.keys(sub.getState().data)).toEqual(['X'])
+        h.resolveNextCommit()
+        h.rejectNextCommit('not-found')
+        await flush()
+        await nextTask()
         h.fireCollectionSnapshot({ X: B, Y: { f: 'new', g: 5 } })
         expect(sub.getState().data.Y).toMatchObject({ f: 'new', g: 5 })
         expect(sub.getState().isSynced).toBe(true)

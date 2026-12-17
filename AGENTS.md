@@ -221,9 +221,10 @@ Preserve these unless the task explicitly changes them.
   the baseline advances. Untouched fields follow the server; the client's own
   edits survive; same-field concurrent edits stay last-write-wins (local edit
   preserved and re-sent). Do not gate this rebase on a write being in flight.
-- The echo of an older write must not absorb an edit made after a newer write.
-  While a newer write's snapshot is still to come, an edit equal to `syncState`
-  is unsaved. See "Document Subscriptions" in `docs/architecture.md`.
+- Snapshots arrive late but in submission order. While a write's snapshot is still
+  to come, an edit equal to `syncState` is unsaved, and the snapshot of an older
+  write, or one raised before a rejection, must not absorb an edit. See
+  "Document Subscriptions" and "Rejected writes" in `docs/architecture.md`.
 - A rejected write stays available for an explicit retry, even after its
   optimistic echo: the edit stays in `localState`, `isSynced` is `false`, and
   `error` is set until the edit is saved or nothing is left to save. Snapshots
@@ -262,8 +263,9 @@ Add or update focused tests near the behavior being changed:
 - Structural sharing and dev-mode freezing (identity across edits, snapshots,
   and rebases): `src/__tests__/structural-sharing.test.ts`.
 - Rejected writes and retry: `src/__tests__/rejected-write.test.ts`.
-- Overlapping writes and late echoes: `src/__tests__/inflight-edit.test.ts` and
-  `src/__tests__/overlapping-writes.test.ts`.
+- Overlapping writes and late snapshots: `src/__tests__/inflight-edit.test.ts`,
+  `src/__tests__/overlapping-writes.test.ts`, and
+  `src/__tests__/late-snapshots.test.ts` (exact event order).
 - Snapshot burst batching: `src/__tests__/snapshot-batching.test.ts`.
 - Undo behavior: `src/utils/undo.test.ts`.
 - Store/global sync behavior: `src/core/store.test.ts`.
