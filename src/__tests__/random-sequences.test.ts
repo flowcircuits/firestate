@@ -20,13 +20,13 @@ vi.mock('firebase/firestore', async () => {
     return buildFirestoreMock(actual as unknown as Record<string, unknown>)
 })
 
-import { FieldPath } from 'firebase/firestore'
-import { createHarness, type BatchOp, type CommitRecord } from './test-harness'
+import { increment } from 'firebase/firestore'
+import { createHarness } from './test-harness'
 import {
-    createSnapshotQueue,
-    installTaskQueue,
-    runAllTasks,
-    uninstallTaskQueue,
+    createFirestoreModel,
+    installAppTimers,
+    runAppTimers,
+    uninstallAppTimers,
 } from './snapshot-model'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
@@ -49,38 +49,6 @@ const createRandom = (seed: number) => () => {
     return seed / 2 ** 32
 }
 
-const opsOf = (commit: CommitRecord): BatchOp[] =>
-    commit.ops ?? [{ ...commit, type: commit.kind } as BatchOp]
-
-const idOf = (op: BatchOp) => (op.ref as { id: string }).id
-
-/** The documents after `commit`, or undefined when an update has no target. */
-const apply = (docs: Docs, commit: CommitRecord): Docs | undefined => {
-    const next = { ...docs }
-    for (const op of opsOf(commit)) {
-        const id = idOf(op)
-        if (op.type === 'delete') {
-            delete next[id]
-        } else if (op.type === 'set') {
-            const { f, g } = op.data as Data
-            next[id] = { f, g }
-        } else {
-            const doc = next[id]
-            if (!doc) return undefined
-            const changed = { ...doc }
-            const args = op.fieldArgs ?? []
-            for (let i = 0; i < args.length; i += 2) {
-                const field = FIELDS.find((name) =>
-                    (args[i] as FieldPath).isEqual(new FieldPath(name))
-                )
-                if (field) changed[field] = args[i + 1] as number
-            }
-            next[id] = changed
-        }
-    }
-    return next
-}
-
 const serialize = (docs: Docs) =>
     JSON.stringify(
         Object.entries(docs)
@@ -94,6 +62,13 @@ interface Options {
     rejects?: boolean
     remoteEdits?: boolean
     remoteDeletes?: boolean
+    /** Some edits of `g` are `increment(1)`. */
+    increments?: boolean
+    /**
+     * Let the SDK run operations, deliver events, and run the app's timers at
+     * random moments, instead of running each operation at once.
+     */
+    drifts?: boolean
 }
 
 const run = async (
@@ -125,51 +100,34 @@ const run = async (
     sub.load()
 
     const ids = kind === 'document' ? ['X'] : ['X', 'Y']
-    let server: Docs = Object.fromEntries(ids.map((id) => [id, { f: 0, g: 0 }]))
-    const fire = (docs: Docs) =>
-        kind === 'document'
-            ? h.fireDocSnapshot(docs.X ?? null)
-            : h.fireCollectionSnapshot(docs)
-    const snapshots = createSnapshotQueue(fire)
+    const initial: Docs = Object.fromEntries(
+        ids.map((id) => [id, { f: 0, g: 0 }])
+    )
+    const seenMissing = new Set<string>()
+    const fire = (docs: Docs) => {
+        for (const id of ids) if (!docs[id]) seenMissing.add(id)
+        if (kind === 'document') h.fireDocSnapshot(docs.X ?? null)
+        else h.fireCollectionSnapshot(docs)
+    }
+    const model = createFirestoreModel(h, initial as never, fire as never)
+    const server = () => model.server() as Docs
     const shown = (): Docs => {
         const { data } = sub.getState()
         if (kind === 'collection') return data as Docs
         return data ? { X: data as Data } : {}
     }
-    let lastView = serialize(server)
-    const raise = () => {
-        const view = h
-            .pendingCommits()
-            .reduce((docs, commit) => apply(docs, commit) ?? docs, server)
-        if (serialize(view) === lastView) return
-        lastView = serialize(view)
-        snapshots.raise(view)
-    }
-    const flush = async () => {
-        for (let i = 0; i < 6; i++) await h.flushMicrotasks()
+    const run = async () => {
+        await model.flush()
+        if (!options.drifts) await model.runOperations()
     }
     const save = async () => {
         void sub.sync()
-        await flush()
-        raise()
+        await run()
     }
-    const settleOldest = async (accepts: boolean) => {
-        const [commit] = h.pendingCommits()
-        if (!commit) return
-        const next = accepts ? apply(server, commit) : undefined
-        if (next) {
-            server = next
-            h.resolveNextCommit()
-        } else {
-            h.rejectNextCommit('permission-denied')
-        }
-        await flush()
-        raise()
-    }
-    fire(server)
+    fire(initial)
 
     // The user's own actions only. `touched` holds the paths they decided.
-    let model: Docs = server
+    let intended: Docs = initial
     const history: Docs[] = []
     const touched = new Set<string>()
     const theirs: Record<string, number> = {}
@@ -177,51 +135,91 @@ const run = async (
     const log: string[] = []
 
     const edit = (id: string, field: Field, value: number) => {
-        const doc = model[id]
+        const doc = intended[id]
         if (doc) {
             touched.add(`${id}.${field}`)
             // The library records an undo step when the shown value changes.
-            if (shown()[id]?.[field] !== value) history.push(model)
-            model = { ...model, [id]: { ...doc, [field]: value } }
+            if (shown()[id]?.[field] !== value) history.push(intended)
+            intended = { ...intended, [id]: { ...doc, [field]: value } }
         }
         const handle = sub.getHandle() as { update: (diff: object) => void }
         const diff = { [field]: value }
         handle.update(kind === 'document' ? diff : { [id]: diff })
     }
     const remove = (id: string) => {
-        if (model[id]) {
-            history.push(model)
-            model = { ...model }
-            delete model[id]
+        if (intended[id]) {
+            history.push(intended)
+            intended = { ...intended }
+            delete intended[id]
             touched.add(id)
         }
+        if (deletedByOthers.has(id)) deletedByOthersFirst.add(id)
         const handle = sub.getHandle()
         if ('remove' in handle) handle.remove(id)
         else handle.delete()
     }
+    // An undo of our delete brings a document back, unless another client had
+    // deleted it first and that snapshot is still to come. Then it stays gone.
+    const deletedByOthersFirst = new Set<string>()
     const undo = async () => {
-        const before = model
-        model = history.pop() ?? model
+        const before = intended
+        intended = history.pop() ?? intended
         for (const id of ids) {
-            if (!before[id] !== !model[id]) {
+            if (!before[id] !== !intended[id]) {
                 touched.add(id)
-                deletedByOthers.delete(id)
+                if (!deletedByOthersFirst.has(id) || seenMissing.has(id))
+                    deletedByOthers.delete(id)
             }
             for (const field of FIELDS) {
-                if (before[id]?.[field] !== model[id]?.[field])
-                    touched.add(`${id}.${field}`)
+                if (before[id]?.[field] === intended[id]?.[field]) continue
+                const path = `${id}.${field}`
+                if (intended[id]?.[field] === undefined) touched.delete(path)
+                else touched.add(path)
             }
         }
         await store.undoManager.undo()
     }
 
     for (let i = 0; i < 12; i++) {
+        if (options.drifts) {
+            for (let steps = Math.floor(random() * 4); steps > 0; steps--) {
+                const step = random()
+                if (step < 0.45) await model.runOperation()
+                else if (step < 0.9) model.deliver()
+                else runAppTimers()
+                log.push(step < 0.45 ? 'run' : step < 0.9 ? 'event' : 'timers')
+            }
+        }
         const action = random()
         const id = ids[Math.floor(random() * ids.length)]!
         const field = random() < 0.6 ? 'f' : 'g'
         const value = Math.floor(random() * 3)
         const isShown = shown()[id] !== undefined
-        if (action < 0.3) {
+        if (
+            action < 0.3 &&
+            options.increments &&
+            field === 'g' &&
+            value === 2
+        ) {
+            // The result is the server's to decide, until the user sets `g`.
+            log.push(`increment ${id}.g`)
+            touched.delete(`${id}.g`)
+            const forget = (docs: Docs): Docs =>
+                docs[id]
+                    ? { ...docs, [id]: { ...docs[id], g: undefined } }
+                    : docs
+            intended = forget(intended)
+            // It is not in the undo history, so an undo does not change it.
+            history.splice(0, history.length, ...history.map(forget))
+            const handle = sub.getHandle() as {
+                update: (diff: object, options: object) => void
+            }
+            const diff = { g: increment(1) }
+            handle.update(kind === 'document' ? diff : { [id]: diff }, {
+                undoable: false,
+            })
+            await save()
+        } else if (action < 0.3) {
             if (!isShown) continue
             log.push(`edit ${id}.${field}=${value}`)
             edit(id, field, value)
@@ -238,64 +236,62 @@ const run = async (
             log.push('save')
             await save()
         } else if (action < 0.8) {
-            const docs = snapshots.deliverNext()
+            const docs = model.deliverSnapshot() as Docs | undefined
             if (docs) log.push(`deliver ${serialize(docs)}`)
         } else if (action < 0.92) {
             const accepts = !options.rejects || random() < 0.6
             log.push(accepts ? 'accept' : 'reject')
-            await settleOldest(accepts)
+            if (accepts) model.accept()
+            else model.reject()
+            await run()
         } else if (options.remoteDeletes) {
-            const isBusy = h
-                .pendingCommits()
-                .some((commit) =>
-                    opsOf(commit).some(
-                        (op) => op.type !== 'update' && idOf(op) === id
-                    )
-                )
-            if (!server[id] || isBusy) continue
+            if (!server()[id] || model.isReplacing(id)) continue
             log.push(`other client deletes ${id}`)
-            server = { ...server }
-            delete server[id]
+            model.remote((docs) => {
+                const { [id]: _, ...rest } = docs
+                return rest
+            })
             deletedByOthers.add(id)
-            raise()
-        } else if (options.remoteEdits && server[id]) {
+            seenMissing.delete(id)
+            await run()
+        } else if (options.remoteEdits && server()[id]) {
             theirs[id] = 100 + i
             log.push(`other client sets ${id}.g=${theirs[id]}`)
-            server = { ...server, [id]: { ...server[id], g: theirs[id] } }
-            raise()
+            model.remote((docs) => ({
+                ...docs,
+                [id]: { ...docs[id], g: theirs[id] },
+            }))
+            await run()
         }
     }
 
     // Accept and deliver all that is left, and save until nothing is sent.
     for (let round = 0; round < 12; round++) {
-        runAllTasks()
-        while (h.pendingCommits().length) {
-            await settleOldest(true)
-            runAllTasks()
-        }
+        await model.settle()
         if (sub.getState().isSynced) break
         await save()
     }
-    runAllTasks()
+    await model.settle()
 
+    const stored = server()
     const problems: string[] = []
     for (const id of ids) {
         if (options.remoteDeletes) {
-            if (deletedByOthers.has(id) && server[id])
+            if (deletedByOthers.has(id) && stored[id])
                 problems.push(`${id} was recreated`)
             continue
         }
-        if (touched.has(id) && !model[id] !== !server[id]) {
-            problems.push(`${id} ${server[id] ? 'came back' : 'is gone'}`)
+        if (touched.has(id) && !intended[id] !== !stored[id]) {
+            problems.push(`${id} ${stored[id] ? 'came back' : 'is gone'}`)
         }
-        if (!model[id] || !server[id]) continue
+        if (!intended[id] || !stored[id]) continue
         for (const field of FIELDS) {
             const path = `${id}.${field}`
             const isContested = options.remoteEdits && field === 'g'
             if (
                 touched.has(path) &&
                 !isContested &&
-                server[id]![field] !== model[id]![field]
+                stored[id]![field] !== intended[id]![field]
             )
                 problems.push(`${path} lost the user's value`)
         }
@@ -303,11 +299,11 @@ const run = async (
             theirs[id] !== undefined &&
             !touched.has(id) &&
             !touched.has(`${id}.g`) &&
-            server[id]!.g !== theirs[id]
+            stored[id]!.g !== theirs[id]
         )
             problems.push(`${id}.g lost the other client's value`)
     }
-    if (serialize(shown()) !== serialize(server))
+    if (serialize(shown()) !== serialize(stored))
         problems.push('the view differs from the server')
     if (!sub.getState().isSynced) problems.push('it never settles')
     sub.stop()
@@ -315,14 +311,14 @@ const run = async (
 }
 
 beforeEach(() => {
-    installTaskQueue()
+    installAppTimers()
     vi.spyOn(console, 'error').mockImplementation(() => {})
     vi.spyOn(console, 'warn').mockImplementation(() => {})
 })
 
 afterEach(() => {
     vi.restoreAllMocks()
-    uninstallTaskQueue()
+    uninstallAppTimers()
 })
 
 const groups: Record<string, Options> = {
@@ -342,6 +338,27 @@ const groups: Record<string, Options> = {
         deletes: true,
         rejects: true,
         remoteDeletes: true,
+    },
+    'increments and edits': { saveEachEdit: true, increments: true },
+    'drifting edits and undos': { saveEachEdit: true, drifts: true },
+    'drifting increments and edits': {
+        saveEachEdit: true,
+        increments: true,
+        drifts: true,
+    },
+    'drifting deletes, rejections, and other clients': {
+        saveEachEdit: true,
+        deletes: true,
+        rejects: true,
+        remoteEdits: true,
+        drifts: true,
+    },
+    "drifting other clients' deletes": {
+        saveEachEdit: true,
+        deletes: true,
+        rejects: true,
+        remoteDeletes: true,
+        drifts: true,
     },
 }
 

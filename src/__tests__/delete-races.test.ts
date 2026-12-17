@@ -11,12 +11,12 @@ vi.mock('firebase/firestore', async () => {
 
 import { createHarness, type Harness } from './test-harness'
 import {
-    createSnapshotQueue,
-    installTaskQueue,
+    createFirestoreModel,
+    installAppTimers,
     openModel,
-    runAllTasks,
-    uninstallTaskQueue,
+    uninstallAppTimers,
     type Data,
+    type Docs,
 } from './snapshot-model'
 import { createCollectionSubscription } from '../core/collection'
 import { createStore, type FirestateStore } from '../core/store'
@@ -31,7 +31,7 @@ let store: FirestateStore
 let stop: () => void
 
 beforeEach(() => {
-    installTaskQueue()
+    installAppTimers()
     vi.clearAllMocks()
     vi.spyOn(console, 'error').mockImplementation(() => {})
     store = createStore({ firestore: {} as never, autosave: 0 })
@@ -41,7 +41,7 @@ beforeEach(() => {
 afterEach(() => {
     stop()
     vi.restoreAllMocks()
-    uninstallTaskQueue()
+    uninstallAppTimers()
 })
 
 const saved = (value: string) => ({
@@ -89,6 +89,41 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             expect(await t.finish()).toEqual(saved('B0'))
         })
 
+        it('keeps the undo when Firestore delivers nothing for a long time', async () => {
+            const t = open()
+            t.hold()
+            t.remove()
+            await t.save()
+            t.runAppTimers()
+            await t.undo()
+            await t.release()
+            t.runAppTimers()
+            await t.accept()
+            t.runAppTimers()
+            expect(t.state()).toMatchObject({ view: 'A0', isSynced: false })
+            t.deliver('-')
+            expect(t.state()).toMatchObject({ view: 'A0', isSynced: false })
+            expect(await t.save()).toBe('set A0')
+            expect(await t.finish()).toEqual(saved('A0'))
+        })
+
+        it('waits for a delayed rollback of a rejected delete', async () => {
+            const t = open()
+            t.remove()
+            await t.save()
+            t.deliver('-')
+            await t.reject()
+            await t.undo()
+            t.runAppTimers()
+            t.edit({ f: 'B' })
+            t.runAppTimers()
+            expect(t.state()).toMatchObject({ view: 'B0', isSynced: false })
+            t.deliver('A0')
+            expect(t.state()).toMatchObject({ view: 'B0', isSynced: false })
+            expect(await t.save()).toMatchObject({ f: 'B' })
+            expect(await t.finish()).toEqual(saved('B0'))
+        })
+
         it('keeps the undo of an edit and a delete that are both in flight', async () => {
             const t = open()
             t.edit({ f: 'B' })
@@ -128,9 +163,11 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             await t.save()
             await t.undo()
             t.edit({ f: 'B' })
-            expect(await t.save()).toBe('set B0')
+            // Who deleted the document is not known yet, so this waits.
+            expect(await t.save()).toBeUndefined()
             t.deliver('-')
             expect(t.state()).toMatchObject({ view: 'B0', isSynced: false })
+            expect(await t.save()).toBe('set B0')
             t.remove()
             expect(await t.save()).toBe('delete')
             t.deliver('B0')
@@ -216,7 +253,7 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
                 t.edit({ f: 'B' })
                 await t.save()
                 if (order === 'before') t.deliver('-')
-                t.runTimers()
+                t.deliverAll()
                 expect(t.state().view).toBe('-')
                 expect(await t.finish()).toMatchObject({
                     view: '-',
@@ -252,6 +289,85 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             expect(await t.finish()).toMatchObject({ view: '-', server: '-' })
         })
 
+        it('wins when Firestore runs it after the app timers of our delete', async () => {
+            const t = open()
+            t.hold()
+            await t.remoteDelete()
+            t.remove()
+            await t.save()
+            t.runAppTimers()
+            await t.undo()
+            await t.release()
+            t.runAppTimers()
+            t.deliver('-')
+            expect(t.state()).toMatchObject({ view: '-', isSynced: true })
+            expect(await t.save()).toBeUndefined()
+            expect(await t.finish()).toMatchObject({ view: '-', server: '-' })
+        })
+
+        it('wins when our rejected delete was undone and it arrives late', async () => {
+            const t = open()
+            t.hold()
+            await t.remoteDelete()
+            t.remove()
+            await t.save()
+            await t.undo()
+            await t.release()
+            await t.reject()
+            t.runAppTimers()
+            // Not delivered yet, so the undo still stands.
+            expect(t.state()).toMatchObject({ view: 'A0', isSynced: false })
+            t.deliverAll()
+            expect(t.state().view).toBe('-')
+            expect(await t.finish()).toMatchObject({ view: '-', server: '-' })
+        })
+
+        it('does not remove a document that the user creates after it', async () => {
+            const t = open()
+            t.hold()
+            await t.remoteDelete()
+            t.remove()
+            await t.save()
+            t.create({ f: 'N', g: 1 })
+            t.runAppTimers()
+            await t.release()
+            await t.reject()
+            t.deliverAll()
+            expect(t.state()).toMatchObject({ view: 'N1', isSynced: false })
+            expect(await t.save()).toBe('set N1')
+            expect(await t.finish()).toEqual(saved('N1'))
+        })
+
+        it('wins over the saved undo of a rejected delete and an edit of it', async () => {
+            const t = open()
+            t.hold()
+            await t.remoteDelete()
+            t.remove()
+            await t.save()
+            await t.undo()
+            await t.release()
+            await t.reject()
+            t.edit({ f: 'B' })
+            // An update does not create the document again, setDoc would.
+            expect(await t.save()).toEqual({ f: 'B' })
+            expect(await t.finish()).toMatchObject({ view: '-', server: '-' })
+        })
+
+        it('wins over an edit of a restored document that is not shown yet', async () => {
+            const t = open()
+            t.remove()
+            await t.save()
+            await t.undo()
+            t.deliver('-')
+            await t.accept()
+            expect(await t.save()).toBe('set A0')
+            await t.accept()
+            await t.remoteDelete()
+            t.edit({ f: 'B' })
+            expect(await t.save()).toEqual({ f: 'B' })
+            expect(await t.finish()).toMatchObject({ view: '-', server: '-' })
+        })
+
         it('settles our own delete of the same document', async () => {
             const t = open()
             await t.remoteDelete()
@@ -259,7 +375,7 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             await t.save()
             t.deliver('-')
             await t.accept()
-            t.runTimers()
+            t.deliverAll()
             expect(t.state()).toEqual({
                 view: '-',
                 isSynced: true,
@@ -285,9 +401,6 @@ it('settles the delete of a restored document that was never created', async () 
 describe('a collection batch with a delete and another document', () => {
     const A: Data = { f: 'A', g: 0 }
     const B: Data = { f: 'B', g: 0 }
-    const flush = async () => {
-        for (let i = 0; i < 5; i++) await h.flushMicrotasks()
-    }
     const open = () => {
         const sub = createCollectionSubscription({
             store,
@@ -296,96 +409,131 @@ describe('a collection batch with a delete and another document', () => {
         })
         stop = sub.stop
         sub.load()
-        h.fireCollectionSnapshot({ X: A, Y: A })
-        const save = async () => {
-            void sub.sync()
-            await flush()
+        const fire = (docs: Docs) => h.fireCollectionSnapshot(docs)
+        const initial = { X: { ...A }, Y: { ...A } }
+        const model = createFirestoreModel(h, initial, fire)
+        fire(initial)
+        const run = async () => {
+            await model.flush()
+            await model.runOperations()
         }
-        const snapshots = createSnapshotQueue(h.fireCollectionSnapshot)
-        const deliver = (docs: Record<string, Data>) => {
-            snapshots.raise(docs)
-            snapshots.deliverNext()
+        return {
+            sub,
+            model,
+            save: async () => {
+                void sub.sync()
+                await run()
+            },
+            accept: () => (model.accept(), run()),
+            reject: () => (model.reject(), run()),
+            changeRemotely: (id: string, diff: Partial<Data>) => {
+                model.remote((docs) => ({
+                    ...docs,
+                    [id]: { ...docs[id], ...diff },
+                }))
+                return run()
+            },
+            deleteRemotely: (id: string) => {
+                model.remote((docs) => {
+                    const { [id]: _, ...rest } = docs
+                    return rest
+                })
+                return run()
+            },
+            data: () => {
+                const { data } = sub.getState()
+                return Object.fromEntries(
+                    Object.entries(data).map(([id, { f, g }]) => [id, { f, g }])
+                )
+            },
+            lastWrite: () => h.pendingCommits().at(-1)?.ops,
         }
-        return { sub, save, deliver, snapshots }
     }
 
     it('creates a document again when the rejected batch repeated its delete', async () => {
-        const { sub, save, deliver } = open()
-        sub.getHandle().remove('Y')
-        await save()
-        // Another client deletes X, so the next batch fails.
-        sub.getHandle().update({ X: { f: 'B' } })
-        await save()
+        const t = open()
+        t.sub.getHandle().remove('Y')
+        await t.save()
+        await t.deleteRemotely('X')
+        t.sub.getHandle().update({ X: { f: 'B' } })
+        await t.save()
         await store.undoManager.undo()
         await store.undoManager.undo()
-        deliver({ X: A })
-        deliver({})
-        h.resolveNextCommit()
-        await flush()
-        h.rejectNextCommit('not-found')
-        await flush()
-        expect(sub.getState().data).toMatchObject({ Y: A })
+        await t.accept()
+        await t.accept()
+        while (t.model.hasDeliveries()) t.model.deliver()
+        expect(t.data()).toEqual({ Y: A })
 
-        await save()
-        expect(h.pendingCommits().at(-1)?.ops).toMatchObject([
+        await t.save()
+        expect(t.lastWrite()).toMatchObject([
             { type: 'set', ref: { id: 'Y' }, data: A },
         ])
     })
 
     it('keeps an undo when a later batch repeats the rejected delete', async () => {
-        const { sub, save, snapshots } = open()
-        sub.getHandle().remove('Y')
-        await save()
-        snapshots.raise({ X: A })
-        sub.getHandle().update({ X: { f: 'B' } })
-        await save()
-        expect(h.pendingCommits().at(-1)?.ops).toMatchObject([
+        const t = open()
+        t.sub.getHandle().remove('Y')
+        await t.save()
+        t.sub.getHandle().update({ X: { f: 'B' } })
+        await t.save()
+        expect(t.lastWrite()).toMatchObject([
             { type: 'update', ref: { id: 'X' } },
             { type: 'delete', ref: { id: 'Y' } },
         ])
-        snapshots.raise({ X: B })
-        snapshots.deliverNext()
-        h.rejectNextCommit('permission-denied')
-        await flush()
-        h.resolveNextCommit()
-        await flush()
+        t.model.deliverSnapshot()
+        await t.reject()
+        await t.accept()
         await store.undoManager.undo()
         await store.undoManager.undo()
-        snapshots.deliverNext()
-        expect(sub.getState().data).toMatchObject({ X: A, Y: A })
-        expect(sub.getState().isSynced).toBe(false)
+        while (t.model.hasDeliveries()) t.model.deliver()
+        expect(t.data()).toEqual({ X: A, Y: A })
+        expect(t.sub.getState().isSynced).toBe(false)
     })
 
-    it('creates a document that was added again after a rejected delete', async () => {
-        const { sub, save, deliver } = open()
-        sub.getHandle().remove('Y')
-        await save()
-        deliver({ X: A })
-        // Another client deleted Y first, so no rollback follows.
-        h.rejectNextCommit('permission-denied')
-        await flush()
-        sub.getHandle().add('Y', B)
-        runAllTasks()
-        expect(sub.getState().data).toMatchObject({ Y: B })
-        await save()
-        expect(h.pendingCommits().at(-1)?.ops).toMatchObject([
-            { type: 'set', ref: { id: 'Y' }, data: B },
-        ])
+    it('keeps an undone delete that still hides its document after it was rejected', async () => {
+        const t = open()
+        t.sub.getHandle().remove('X')
+        await t.save()
+        await t.changeRemotely('Y', { g: 7 })
+        await t.reject()
+        await store.undoManager.undo()
+        // Our delete, and then the change of Y while the delete still shows.
+        t.model.deliverSnapshot()
+        t.model.deliverSnapshot()
+        expect(t.data()).toEqual({ X: A, Y: { ...A, g: 7 } })
+        while (t.model.hasDeliveries()) t.model.deliver()
+        expect(t.data()).toEqual({ X: A, Y: { ...A, g: 7 } })
+        expect(t.sub.getState().isSynced).toBe(true)
+    })
+
+    it("follows another client's delete before two rejected batches with the same delete", async () => {
+        const t = open()
+        await t.deleteRemotely('Y')
+        t.sub.getHandle().remove('Y')
+        await t.save()
+        t.sub.getHandle().update({ X: { f: 'B' } })
+        await t.save()
+        await store.undoManager.undo()
+        await store.undoManager.undo()
+        await t.reject()
+        await t.reject()
+        while (t.model.hasDeliveries()) t.model.deliver()
+        expect(t.data()).toEqual({ X: A })
+        await t.save()
+        expect(t.lastWrite()).toBeUndefined()
     })
 
     it('follows a rollback of only one document', async () => {
-        const { sub, save, deliver } = open()
-        sub.getHandle().update({ X: { f: 'B' } })
-        sub.getHandle().remove('Y')
-        await save()
-        deliver({ X: B })
-        h.rejectNextCommit('not-found')
-        await flush()
-        // Y was already gone, so the rollback changes only X.
-        deliver({ X: A })
-        expect(sub.getState().data).toMatchObject({ X: B })
-        expect(sub.getState().isSynced).toBe(false)
-        expect(sub.getState().error).toBeDefined()
+        const t = open()
+        await t.deleteRemotely('Y')
+        t.sub.getHandle().update({ X: { f: 'B' } })
+        t.sub.getHandle().remove('Y')
+        await t.save()
+        await t.reject()
+        while (t.model.hasDeliveries()) t.model.deliver()
+        expect(t.data()).toEqual({ X: B })
+        expect(t.sub.getState().isSynced).toBe(false)
+        expect(t.sub.getState().error).toBeDefined()
     })
 })
 
@@ -405,4 +553,45 @@ it('takes a rejected edit back although a late snapshot shows it', async () => {
         expect(t.state().view).toBe('A1')
     }
     expect(await t.finish()).toEqual(saved('A1'))
+})
+
+describe.each(['document', 'collection'] as const)('%s retry', (kind) => {
+    const open = () => {
+        const model = openModel(kind, store, h)
+        stop = model.stop
+        return model
+    }
+
+    it('keeps the edit when its first rollback arrives after the retry was accepted', async () => {
+        const t = open()
+        t.edit({ f: 'B' })
+        await t.save()
+        await t.remoteEdit({ g: 7 })
+        await t.reject()
+        t.deliver('B0')
+        t.deliver('B7')
+        await t.save()
+        await t.accept()
+        expect(t.state().view).toBe('B7')
+        t.deliver('A7')
+        expect(t.state()).toMatchObject({ view: 'B7' })
+        expect(await t.finish()).toEqual(saved('B7'))
+    })
+
+    it('keeps the edit that an accepted save repeats after a rejected one', async () => {
+        const t = open()
+        t.edit({ f: 'B' })
+        await t.save()
+        t.edit({ g: 1 })
+        await t.save()
+        t.deliver('B0')
+        await t.reject()
+        t.edit({ f: 'B', g: 2 })
+        await t.save()
+        await t.reject()
+        await t.accept()
+        t.deliverAll()
+        expect(t.state()).toMatchObject({ view: 'B2' })
+        expect(await t.finish()).toEqual(saved('B2'))
+    })
 })

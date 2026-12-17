@@ -23,16 +23,20 @@ import type {
 } from '../types'
 import type { FirestateStore } from './store'
 import {
-    afterRollback,
+    acceptSnapshot,
     collectionOperations,
-    dropPassedRollbacks,
-    expireUnreportedWrite,
+    findPendingDelete,
+    findPendingRollback,
     getExpectedView,
+    getRolledBackView,
     getWriteBase,
-    isDeletedBy,
-    matchSnapshot,
+    isOwnDelete,
+    isViewPending,
+    isWritePending,
     noteRejection,
     settleOutstandingWrite,
+    submitWrite,
+    takeShownWrite,
     trackWrite,
     type OutstandingWrite,
     type Rejection,
@@ -257,6 +261,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const operations = collectionOperations<TData>()
     const subscribers = new Set<Subscriber<CollectionState<TData>>>()
     let unsubscribeListener: Unsubscribe | null = null
+    // Documents that add() created again after a local delete. Unlike an undo of
+    // that delete, they do not give way to another client's delete.
+    const recreatedIds = new Set<string>()
     let autosaveTimeout: ReturnType<typeof setTimeout> | null = null
     // Whether an edit was made after the last sync() submitted localState.
     let hasUnsubmittedEdit = false
@@ -519,6 +526,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             )
         }
 
+        if (!(id in currentData)) recreatedIds.add(id)
+
         // An add over a document whose delete was rejected, and that the
         // listener does not show, is a creation and not an undo of the delete.
         const view = state.viewBeforeRejection
@@ -548,6 +557,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
         const newLocalState = { ...currentData }
         delete newLocalState[id]
+        recreatedIds.delete(id)
 
         // Push undo eagerly. Inverse diff re-adds the removed doc.
         if (undoOptions?.undoable !== false && onPushUndo) {
@@ -625,7 +635,15 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         accepted: OutstandingWrite<Record<string, TData>>
     ) => {
         const { payload, retriedError } = accepted
-        dropPassedRollbacks(state, accepted)
+        accepted.isAccepted = true
+        // See document.ts.
+        const view = state.viewBeforeRejection
+        if (view && state.pendingRollbacks.length > 0) {
+            state.syncState = {
+                ...state.syncState,
+                ...getRolledBackView(state, view, operations),
+            }
+        }
         // The server durably accepted this batch — record it for the
         // next snapshot's rebase to drop committed sentinels.
         if (payload !== null) state.committedWrite = payload
@@ -637,8 +655,24 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // while its edits are unsaved.
         if (state.writeError === retriedError) clearWriteError()
         else settleWriteError()
-        if (state.viewBeforeRejection === undefined) notify()
-        else handleSnapshot(state.viewBeforeRejection)
+        confirmView(accepted)
+    }
+
+    // See document.ts.
+    const confirmView = async (
+        accepted: OutstandingWrite<Record<string, TData>>
+    ): Promise<void> => {
+        const view = state.viewBeforeRejection
+        const pendingRollback =
+            view && findPendingRollback(state, view, operations)
+        if (pendingRollback) {
+            notify()
+            await pendingRollback.whenRolledBack
+            if (!unsubscribeListener || state.viewBeforeRejection !== view) return
+            return confirmView(accepted)
+        }
+        if (view === undefined || isWritePending(state, accepted)) notify()
+        else handleSnapshot(view, accepted, true)
     }
 
     // See document.ts.
@@ -650,24 +684,24 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         state.viewBeforeRejection ??= view
         state.syncState = rolledBack
         state.localState ??= view
+    }
 
-        // See document.ts.
-        const shown = state.viewBeforeRejection
-        const restored = Object.keys(rolledBack).filter(
-            (docId) => !(docId in shown)
+    // See document.ts.
+    const handleRolledBack = () => {
+        const view = state.viewBeforeRejection
+        if (!unsubscribeListener || state.pendingRollbacks.length > 0 || !view)
+            return settleUnchangedEdits()
+        const gone = Object.keys(state.syncState ?? {}).filter(
+            (docId) => !(docId in view)
         )
-        if (restored.length === 0) return
-        afterRollback(() => {
-            if (!unsubscribeListener || state.viewBeforeRejection !== shown) {
-                return
-            }
-            // add() may have replaced one since, which is a creation.
-            const gone = restored.filter((id) => id in (state.syncState ?? {}))
-            state.syncState = withoutDocs(state.syncState, gone)
-            state.localState = withoutDocs(state.localState, gone)
-            if (isEditUnchanged()) dropEdit()
-            else notify()
-        })
+        if (gone.length === 0) return settleUnchangedEdits()
+        state.syncState = withoutDocs(state.syncState, gone)
+        state.localState = withoutDocs(
+            state.localState,
+            gone.filter((docId) => !recreatedIds.has(docId))
+        )
+        if (isEditUnchanged()) dropEdit()
+        else notify()
     }
 
     // See document.ts.
@@ -684,7 +718,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
     // See document.ts.
     const isEditUnchanged = (): boolean =>
-        state.unreportedWrites.length === 0 &&
+        !isViewPending(state) &&
         state.syncState !== undefined &&
         state.localState !== undefined &&
         isDeepEqual(state.localState, state.syncState) &&
@@ -693,8 +727,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
     const dropEdit = () => {
         if (state.viewBeforeRejection !== undefined) {
-            state.pendingRollbacks = []
-            handleSnapshot(state.viewBeforeRejection)
+            handleSnapshot(state.viewBeforeRejection, undefined, true)
             return
         }
         state.localState = undefined
@@ -702,30 +735,53 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         notify()
     }
 
-    const expire = (settled: OutstandingWrite<Record<string, TData>>) =>
-        expireUnreportedWrite(state, settled, () => {
-            if (!unsubscribeListener || !isEditUnchanged()) return
-            // See document.ts.
-            if (!isRetrying()) state.writeError = undefined
-            dropEdit()
-        })
+    // See document.ts.
+    const settleUnchangedEdits = () => {
+        if (
+            !unsubscribeListener ||
+            state.pendingRollbacks.length > 0 ||
+            !isEditUnchanged()
+        )
+            return
+        if (!isRetrying()) state.writeError = undefined
+        dropEdit()
+    }
 
     const handleWriteRejection = (
         error: Error,
         rejected: OutstandingWrite<Record<string, TData>>,
         later: OutstandingWrite<Record<string, TData>>[]
     ) => {
-        noteRejection(state, { rejected, later, error }, operations)
+        noteRejection(
+            firestore,
+            state,
+            { rejected, later, error },
+            operations,
+            handleRolledBack
+        )
 
         // See document.ts.
         if (state.syncState !== undefined && unsubscribeListener) {
+            const { syncState } = state
+            const rolledBack = operations.rollBack(
+                syncState,
+                rejected,
+                later.filter((write) => write.reported)
+            )
+            const deletedIds = Object.keys(rolledBack ?? {}).filter(
+                (docId) =>
+                    !(docId in syncState) && !(docId in (rejected.payload ?? {}))
+            )
             takeBack(
-                state.syncState,
-                operations.rollBack(
-                    state.syncState,
-                    rejected,
-                    later.filter((write) => write.reported)
-                )
+                syncState,
+                rejected.reported
+                    ? rolledBack
+                    : {
+                          ...syncState,
+                          ...Object.fromEntries(
+                              deletedIds.map((id) => [id, rolledBack![id]!])
+                          ),
+                      }
             )
         }
 
@@ -746,18 +802,13 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         notify()
     }
 
-    const sync = async () => {
+    const sync = async (): Promise<void> => {
         if (!state.localState) return
         // syncState is guaranteed defined here: every mutation that can set
         // localState bails when syncState is undefined. This guard is purely
         // defensive against a direct sync() call after stop().
         if (state.syncState === undefined) return
         hasUnsubmittedEdit = false
-
-        if (isEditUnchanged()) {
-            dropEdit()
-            return
-        }
 
         const syncState = state.syncState
         const localState = state.localState
@@ -768,12 +819,55 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             { ...syncState, ...state.viewBeforeRejection },
             operations
         )
-        const diff = computeDiff<FirestoreObject>(
-            getWriteBase(syncState, expected, localState),
-            localState
-        )
+        // See document.ts. An explicit add() creates the document in any case.
+        for (const docId of Object.keys(localState)) {
+            if ((expected && docId in expected) || recreatedIds.has(docId))
+                continue
+            const pendingDelete = findPendingDelete(
+                state,
+                (view) => view[docId]
+            )
+            if (pendingDelete && docId in (pendingDelete.base ?? {})) {
+                await pendingDelete.whenShown
+                return sync()
+            }
+        }
+
+        const pendingRollback = state.pendingRollbacks.at(-1)
+        const view = state.viewBeforeRejection
+        const isRestoring =
+            view !== undefined &&
+            Object.keys(localState).some(
+                (docId) =>
+                    docId in syncState &&
+                    !(docId in view) &&
+                    !recreatedIds.has(docId)
+            )
+        if (pendingRollback && isRestoring) {
+            await pendingRollback.whenRolledBack
+            return sync()
+        }
+
+        if (isEditUnchanged()) {
+            dropEdit()
+            return
+        }
+
+        // A document that a write in flight creates exists from then on. An edit
+        // of it must not create it again after another client's delete.
+        const base = { ...getWriteBase(syncState, expected, localState) }
+        for (const docId of Object.keys(localState)) {
+            if (docId in syncState) continue
+            const created =
+                state.unreportedWrites.length > 0 && !recreatedIds.has(docId)
+                    ? expected?.[docId]
+                    : undefined
+            if (created) base[docId] = created
+            else delete base[docId]
+        }
+        const diff = computeDiff<FirestoreObject>(base, localState)
         // See document.ts.
-        if (state.unreportedWrites.length > 0 && isDiffEmpty(diff)) return
+        if (isViewPending(state) && isDiffEmpty(diff)) return
 
         // Snapshot exactly what we're committing so the next snapshot's rebase
         // can recognize committed FieldValue sentinels and drop them. Captured
@@ -782,70 +876,97 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         const submission = trackWrite(
             state,
             {
+                base,
                 payload: committing,
                 replacesDocument: false,
                 retriedError: state.writeError,
             },
             syncState,
+            // See document.ts.
+            state.pendingRollbacks.length === 0
+                ? (state.viewBeforeRejection ?? syncState)
+                : syncState,
             expected,
             operations
         )
 
         try {
-            const batch = writeBatch(firestore)
-            const deleteFieldSentinel = deleteField()
+            const send = async () => {
+                const batch = writeBatch(firestore)
+                const deleteFieldSentinel = deleteField()
 
-            for (const [docId, docDiff] of Object.entries(diff)) {
-                const docRef = doc(collectionRef, docId)
+                for (const [docId, docDiff] of Object.entries(diff)) {
+                    const docRef = doc(collectionRef, docId)
 
-                // Check if this is a delete operation
-                if (
-                    docDiff !== null &&
-                    typeof docDiff === 'object' &&
-                    'isEqual' in docDiff &&
-                    typeof docDiff.isEqual === 'function' &&
-                    (docDiff as { isEqual: (v: unknown) => boolean }).isEqual(deleteFieldSentinel)
-                ) {
-                    batch.delete(docRef)
-                } else if (
-                    !(docId in syncState) ||
-                    !(docId in (submission.base ?? {}))
-                ) {
-                    // New document, or one that the previous batch deletes -
-                    // use set to create it. The payload is the whole document:
-                    // docDiff can hold a deleteField(), which set rejects, when
-                    // a rejected creation lost a field.
-                    batch.set(
-                        docRef,
-                        computeDiff<FirestoreObject>(
-                            {},
-                            localState[docId]
-                        ) as Record<string, unknown>
-                    )
-                } else {
-                    // Existing document — use update with the variadic
-                    // FieldPath form (not a flattened dotted-key object) so a
-                    // "." inside a map key (e.g. an email key `a@b.com`) stays a
-                    // literal segment instead of being re-parsed as a path
-                    // separator. update still fails if the doc doesn't exist, so
-                    // deleted docs are not accidentally recreated.
-                    const args = diffToFieldPathArgs(
-                        docDiff as Record<string, unknown>
-                    )
-                    if (args.length) {
-                        batch.update(
+                    // Check if this is a delete operation
+                    if (
+                        docDiff !== null &&
+                        typeof docDiff === 'object' &&
+                        'isEqual' in docDiff &&
+                        typeof docDiff.isEqual === 'function' &&
+                        (docDiff as { isEqual: (v: unknown) => boolean }).isEqual(deleteFieldSentinel)
+                    ) {
+                        batch.delete(docRef)
+                    } else if (!(docId in base)) {
+                        // New document, or one that the previous batch deletes -
+                        // use set to create it. The payload is the whole document:
+                        // docDiff can hold a deleteField(), which set rejects, when
+                        // a rejected creation lost a field.
+                        batch.set(
                             docRef,
-                            ...(args as [
-                                string | FieldPath,
-                                unknown,
-                                ...unknown[]
-                            ])
+                            computeDiff<FirestoreObject>(
+                                {},
+                                localState[docId]
+                            ) as Record<string, unknown>
                         )
+                    } else {
+                        // Existing document — use update with the variadic
+                        // FieldPath form (not a flattened dotted-key object) so a
+                        // "." inside a map key (e.g. an email key `a@b.com`) stays a
+                        // literal segment instead of being re-parsed as a path
+                        // separator. update still fails if the doc doesn't exist, so
+                        // deleted docs are not accidentally recreated.
+                        const args = diffToFieldPathArgs(
+                            docDiff as Record<string, unknown>
+                        )
+                        if (args.length) {
+                            batch.update(
+                                docRef,
+                                ...(args as [
+                                    string | FieldPath,
+                                    unknown,
+                                    ...unknown[]
+                                ])
+                            )
+                        }
                     }
                 }
-            }
 
-            await batch.commit()
+                await batch.commit()
+            }
+            await submitWrite(
+                firestore,
+                state,
+                submission,
+                send,
+                () => {
+                    // It repeats a write that was rejected since, so now its
+                    // result holds on its own.
+                    if (!state.viewBeforeRejection) return
+                    state.syncState = operations.apply(
+                        state.syncState,
+                        submission
+                    )
+                    if (
+                        unsubscribeListener &&
+                        submission.retriedError &&
+                        !state.outstandingWrites.includes(submission)
+                    ) {
+                        confirmView(submission)
+                    }
+                },
+                settleUnchangedEdits
+            )
         } catch (error) {
             console.error('Collection sync failed:', error)
             const later = settleOutstandingWrite(
@@ -853,15 +974,18 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 submission
             )
             handleWriteRejection(error as Error, submission, later)
-            expire(submission)
             return
         }
         settleOutstandingWrite(state.outstandingWrites, submission)
         handleWriteSuccess(submission)
-        expire(submission)
     }
 
-    const handleSnapshot = (snapshotState: Record<string, TData>) => {
+    const handleSnapshot = (
+        snapshotState: Record<string, TData>,
+        shown: OutstandingWrite<Record<string, TData>> | undefined,
+        // Whether this is the last view again, and not a new snapshot.
+        isReplay = false
+    ) => {
         // `prevSync` is the BASELINE: the server snapshot our pending local
         // edits are measured against. Advanced to `newSyncState` here, after
         // capturing it for the rebase below.
@@ -876,16 +1000,21 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         )
         state.syncState = newSyncState
 
-        const newest = state.unreportedWrites.at(-1)
-        const submitted = newest?.predicted.after
-        const { isBehind, shown, confirmed, rejection } = matchSnapshot(
+        const {
+            confirmed,
+            rejection,
+            submitted,
+            expected: pendingView,
+        } = acceptSnapshot(
             state,
             newSyncState,
-            operations
+            shown,
+            operations,
+            isReplay
         )
-        if (!isBehind) {
-            for (const write of state.outstandingWrites) write.reported = true
-            state.unreportedWrites = []
+        const isBehind = isViewPending(state)
+        for (const docId of recreatedIds) {
+            if (docId in newSyncState) recreatedIds.delete(docId)
         }
 
         // Capture and consume the last committed batch before the rebase: a
@@ -917,7 +1046,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             )
             // See document.ts.
             const target = confirmed ?? newSyncState
-            const expected = (isBehind && newest?.predicted.after) || target
+            const expected = (isBehind && pendingView) || target
             let rebased = applyDiff(
                 expected as FirestoreObject,
                 userEdits
@@ -935,22 +1064,16 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
 
             // A document restored after its delete is whole in `rebased`. See
             // document.ts.
-            const lastShown = shown.at(-1)?.predicted.after
-            const before = lastShown ?? prevSync
-            const after = lastShown ? newSyncState : target
-            for (const [docId, afterDoc] of Object.entries(after)) {
-                const restored = rebased[docId]
-                const beforeDoc = before[docId]
-                if (submitted && !(docId in submitted) && restored && beforeDoc)
+            if (submitted && !shown && !isReplay) {
+                for (const [docId, doc] of Object.entries(target)) {
+                    const restored = rebased[docId]
+                    const before = prevSync[docId]
+                    if (docId in submitted || !restored || !before) continue
                     rebased = {
                         ...rebased,
-                        [docId]: revertChange(
-                            restored,
-                            afterDoc,
-                            beforeDoc,
-                            true
-                        ),
+                        [docId]: revertChange(restored, doc, before, true),
                     }
+                }
             }
 
             // Deletes always win (Bug 2). A doc that existed in the baseline
@@ -959,13 +1082,16 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             // unconditional: classified against the baseline, not the rebased
             // result, so a stale local copy can't resurrect a deleted doc. Only
             // our own delete is not remote: a local copy is then an undo of it,
-            // or a newer batch creates the doc again.
+            // or a newer batch creates the doc again. An explicit add() after a
+            // local delete is a new doc and stays too.
             const remotelyDeleted = Object.keys(prevSync).filter(
                 (docId) =>
                     !(docId in newSyncState) &&
                     !(docId in expected) &&
+                    !(docId in target) &&
                     docId in rebased &&
-                    !isDeletedBy(shown, (view) => view[docId])
+                    !recreatedIds.has(docId) &&
+                    !isOwnDelete(shown, (view) => view[docId])
             )
             const withoutDeleted = withoutDocs(rebased, remotelyDeleted)
 
@@ -1056,7 +1182,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                         id: docSnap.id,
                     }
                 }
-                handleSnapshot(snapshotState)
+                handleSnapshot(snapshotState, takeShownWrite(state))
             },
             handleError
         )

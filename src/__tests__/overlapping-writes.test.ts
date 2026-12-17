@@ -39,9 +39,6 @@ const flush = async () => {
     for (let i = 0; i < 5; i++) await h.flushMicrotasks()
 }
 
-/** Run a zero timeout, after which Firestore has delivered any snapshot. */
-const nextTask = () => new Promise((resolve) => setTimeout(resolve))
-
 const onPushUndo = (
     undo: () => void,
     redo: () => void,
@@ -325,7 +322,7 @@ describe.each([
         await flush()
         while (h.pendingCommits().length) h.resolveNextCommit()
         await flush()
-        await nextTask()
+        h.runFences()
         expect(t.data()).toEqual(B)
         expect(t.sub.getState().isSynced).toBe(true)
 
@@ -428,8 +425,9 @@ describe('an undo of the second of two writes in flight', () => {
                 return
             }
             assert(commit)
-            // Undoing a delete restores the whole document.
-            if (second === 'remove') {
+            // Undoing a delete restores the whole document. If the server
+            // rejected the delete, only the lost edit is missing.
+            if (server === null) {
                 expect(commit).toMatchObject({ kind: 'set', data: B })
             } else {
                 expect(t.written()).toContain('B')
@@ -504,7 +502,11 @@ describe('collection batches on different documents', () => {
         await store.undoManager.undo()
         h.fireCollectionSnapshot({ X: B, Y: A })
 
+        // Who deleted Y is not known yet, so this waits for the next snapshot.
         await sync(sub)
+        expect(h.commitCount()).toBe(2)
+        h.fireCollectionSnapshot({ X: B })
+        await flush()
         expect(h.pendingCommits().at(-1)?.ops).toMatchObject([
             { type: 'set', ref: { id: 'Y' }, data: A },
         ])
@@ -547,7 +549,7 @@ describe('collection batches on different documents', () => {
         h.resolveNextCommit()
         h.rejectNextCommit('not-found')
         await flush()
-        await nextTask()
+        h.runFences()
         h.fireCollectionSnapshot({ X: B, Y: { f: 'new', g: 5 } })
         expect(sub.getState().data.Y).toMatchObject({ f: 'new', g: 5 })
         expect(sub.getState().isSynced).toBe(true)
