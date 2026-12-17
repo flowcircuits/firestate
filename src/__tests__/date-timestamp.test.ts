@@ -247,3 +247,111 @@ describe.each([
         expect(t.isSynced()).toBe(true)
     })
 })
+
+// Two saves are made before the listener shows the first. The restored date
+// equals the last snapshot, but the first save replaces it unless the second is
+// sent too. Firestore raises both snapshots in order and delivers each before
+// or after the saves settle.
+describe.each([
+    ['document', openDocument],
+    ['collection', openCollection],
+])('%s: a date restored and saved before the first snapshot', (_, open) => {
+    const january = new Date('2026-01-01T00:00:00Z')
+    const february = new Date('2026-02-01T00:00:00Z')
+
+    it.each([
+        ['before both saves settle', ['show', 'show', 'save', 'save']],
+        ['after both saves settle', ['save', 'save', 'show', 'show']],
+        ['each after its save settles', ['save', 'show', 'save', 'show']],
+        ['each before its save settles', ['show', 'save', 'show', 'save']],
+    ])(
+        'is sent and kept when the snapshots arrive %s',
+        async (_name, steps) => {
+            const t = open(0)
+            // What Firestore stores, and the view after each write it received.
+            let stored: Data = { at: Timestamp.fromDate(january), name: 'a' }
+            const views: Data[] = []
+            const sync = async () => {
+                const sent = h.commitCount()
+                void t.sub.sync()
+                await flush()
+                if (h.commitCount() === sent) return
+                const [field, value] = t.written() as [FieldPath, Date]
+                expect(field).toEqual(new FieldPath('at'))
+                views.push({ at: Timestamp.fromDate(value), name: 'a' })
+            }
+            t.snapshot(stored)
+
+            t.update({ at: february })
+            await sync()
+            t.update({ at: new Date(january) })
+            await sync()
+            expect(views.map((view) => view.at)).toEqual([
+                Timestamp.fromDate(february),
+                Timestamp.fromDate(january),
+            ])
+
+            let shown = 0
+            let saved = 0
+            for (const step of steps) {
+                if (step === 'show') {
+                    t.snapshot({ ...views[shown++]! })
+                } else {
+                    h.resolveNextCommit()
+                    await flush()
+                    stored = views[saved++]!
+                }
+                // The February snapshot must not replace the restored date.
+                const at = t.data()!.at
+                expect(
+                    at instanceof Date ? Timestamp.fromDate(at) : at
+                ).toEqual(Timestamp.fromDate(january))
+                expect(t.sub.getState().isSynced).toBe(shown === 2)
+            }
+            expect(stored.at).toEqual(Timestamp.fromDate(january))
+            expect(t.data()).toMatchObject(stored)
+
+            // Settled: neither time, a repeated snapshot nor sync() writes again.
+            await new Promise((resolve) => setTimeout(resolve, 5))
+            t.snapshot({ ...stored })
+            await sync()
+            expect(t.sub.getState().isSynced).toBe(true)
+            expect(t.data()).toMatchObject(stored)
+            expect(h.commitCount()).toBe(2)
+        }
+    )
+
+    // Our February write has not been shown yet, so a collaborator's snapshot
+    // that arrives first must not count as its snapshot. A Date must match
+    // snapshots exactly, as a Timestamp does.
+    it.each([
+        ['Date', (date: Date) => date],
+        ['Timestamp', (date: Date) => Timestamp.fromDate(date)],
+    ])(
+        "keeps a newer %s edit when a collaborator's snapshot arrives first",
+        async (_name, form) => {
+            const march = new Date('2026-03-01T00:00:00Z')
+            const t = open(0)
+            t.snapshot({ at: Timestamp.fromDate(january), name: 'a' })
+            t.update({ at: form(february) })
+            void t.sub.sync()
+            await flush()
+            t.update({ at: form(march) })
+
+            t.snapshot({ at: Timestamp.fromDate(march), name: 'a' })
+            t.snapshot({ at: Timestamp.fromDate(february), name: 'a' })
+            expect(t.sub.getState().isSynced).toBe(false)
+            void t.sub.sync()
+            await flush()
+            expect(t.written()).toEqual([new FieldPath('at'), form(march)])
+
+            t.snapshot({ at: Timestamp.fromDate(march), name: 'a' })
+            h.resolveNextCommit()
+            h.resolveNextCommit()
+            await flush()
+            expect(t.data()?.at).toEqual(Timestamp.fromDate(march))
+            expect(t.sub.getState().isSynced).toBe(true)
+            expect(h.commitCount()).toBe(2)
+        }
+    )
+})
