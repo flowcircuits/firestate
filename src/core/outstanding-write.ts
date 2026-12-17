@@ -2,6 +2,7 @@ import type { WithFieldValue } from 'firebase/firestore'
 import type { DeepPartial, FirestoreObject } from '../types'
 import {
     applyDiff,
+    canChangeNothing,
     computeDiff,
     isDeepEqual,
     isDiffEmpty,
@@ -246,7 +247,8 @@ const showsPayload = <T extends FirestoreObject>(
 /**
  * How many of the `unreported` writes `snapshot` shows. Snapshots arrive in
  * submission order, so a snapshot that does not show the first write shows none
- * of them. It can show several, because some writes add nothing new.
+ * of them, unless that write may have changed nothing. It can show several,
+ * because such writes raise no snapshot of their own.
  */
 const countShownWrites = <T extends FirestoreObject>(
     unreported: ReadonlyArray<OutstandingWrite<T>>,
@@ -256,23 +258,21 @@ const countShownWrites = <T extends FirestoreObject>(
     // Every path the writes so far changed, with its latest value.
     let total: Record<string, unknown> = {}
 
-    for (const write of unreported) {
+    for (const [index, write] of unreported.entries()) {
         const { before = {}, after } = write.predicted
         if (after === undefined) break
-        const previous = unreported[count - 1]
+        const previous = unreported[index - 1]
         // After a rollback in between, no snapshot shows both writes.
         if (previous && rejectionsBetween(previous, write).length > 0) break
 
         const added = computeDiff<FirestoreObject>(before, after)
         total = mergeDiffs(total, added)
-        // A write that adds nothing raises no snapshot of its own, so any
-        // snapshot with its values shows it.
         const isShown = isDiffEmpty(added)
             ? count > 0 || showsPayload(snapshot, write)
             : showsChange(snapshot, before, added) &&
               showsChange(snapshot, before, total)
-        if (!isShown) break
-        count++
+        if (isShown) count = index + 1
+        else if (isDiffEmpty(added) || !canChangeNothing(added)) break
     }
     return count
 }

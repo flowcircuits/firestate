@@ -9,7 +9,12 @@ vi.mock('firebase/firestore', async () => {
     return buildFirestoreMock(actual as unknown as Record<string, unknown>)
 })
 
-import { FieldPath, increment, serverTimestamp } from 'firebase/firestore'
+import {
+    arrayUnion,
+    FieldPath,
+    increment,
+    serverTimestamp,
+} from 'firebase/firestore'
 import { createHarness, type Harness } from './test-harness'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
@@ -247,6 +252,34 @@ describe.each([
             expect(t.written()).toContain(requested)
         }
     )
+
+    it('sends an increment in a new map once', async () => {
+        const t = await start({ f: 'B' }, { stats: { count: increment(1) } })
+        t.snapshot(B)
+        t.update({ g: 1 })
+        void t.sub.sync()
+        await flush()
+        expect(t.written()).toEqual([new FieldPath('g'), 1])
+    })
+
+    it('recognizes a save after a transform that changed nothing', async () => {
+        const stored = { ...A, tags: ['a'] }
+        const t = open()
+        t.snapshot(stored)
+        for (const edit of [{ tags: arrayUnion('a') }, { f: 'B' }]) {
+            t.update(edit)
+            void t.sub.sync()
+            await flush()
+        }
+        h.resolveNextCommit()
+        await flush()
+        // The union raises no snapshot of its own.
+        t.snapshot({ ...stored, f: 'B' })
+        h.resolveNextCommit()
+        await flush()
+        expect(t.data()).toEqual({ ...stored, f: 'B' })
+        expect(t.sub.getState().isSynced).toBe(true)
+    })
 
     it('is synced after both echoes when nothing was undone', async () => {
         const t = await start({ f: 'B' }, { f: 'C' })

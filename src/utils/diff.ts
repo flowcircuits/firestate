@@ -318,9 +318,15 @@ export const withSharedTransforms = <T extends FirestoreObject>(
             if (value === other) result[key] = value
         } else if (isPlainObject(value) && isPlainObject(other)) {
             const current = result[key]
-            if (value !== other && isPlainObject(current)) {
-                result[key] = withSharedTransforms(current, value, other)
-            }
+            if (value === current) continue
+            // The map can be new in both. Add it only to hold a transform.
+            const isMap = isPlainObject(current)
+            const nested = withSharedTransforms(
+                isMap ? current : {},
+                value,
+                other
+            )
+            if (isMap || !isDiffEmpty(nested)) result[key] = nested
         }
     }
     return result as T
@@ -341,6 +347,19 @@ const isStoredDifferently = (value: unknown): boolean => {
         value !== null && typeof value === 'object' && !isFirestoreOpaque(value)
     )
 }
+
+/**
+ * Whether `diff` has only values that {@link isStoredDifferently}. Such a write
+ * can leave the stored data as it was.
+ *
+ * @internal
+ */
+export const canChangeNothing = (diff: Record<string, unknown>): boolean =>
+    Object.values(diff).every((value) =>
+        isPlainObject(value)
+            ? canChangeNothing(value)
+            : !isDeleteField(value) && isStoredDifferently(value)
+    )
 
 /**
  * Whether `snapshot` shows `diff`, a change to `before`.
