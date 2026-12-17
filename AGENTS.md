@@ -223,7 +223,8 @@ Preserve these unless the task explicitly changes them.
   preserved and re-sent). Do not gate this rebase on a write being in flight.
 - Snapshots arrive late but in submission order. While a write's snapshot is still
   to come, an edit equal to `syncState` is unsaved, and the snapshot of an older
-  write, or one raised before a rejection, must not absorb an edit. See
+  write, or one raised before a rollback, must not absorb an edit. A document
+  missing because of our own delete is not a remote delete. See
   "Document Subscriptions" and "Rejected writes" in `docs/architecture.md`.
 - A rejected write stays available for an explicit retry, even after its
   optimistic echo: the edit stays in `localState`, `isSynced` is `false`, and
@@ -265,9 +266,11 @@ Add or update focused tests near the behavior being changed:
 - Documents that hold a `DocumentReference`:
   `src/__tests__/document-reference.test.ts`.
 - Rejected writes and retry: `src/__tests__/rejected-write.test.ts`.
+- Own and remote deletes in flight: `src/__tests__/delete-races.test.ts`.
 - Overlapping writes and late snapshots: `src/__tests__/inflight-edit.test.ts`,
   `src/__tests__/overlapping-writes.test.ts`, and
-  `src/__tests__/late-snapshots.test.ts` (exact event order).
+  `src/__tests__/late-snapshots.test.ts`. `src/__tests__/snapshot-model.ts`
+  models the order in which Firestore raises snapshots.
 - Snapshot burst batching: `src/__tests__/snapshot-batching.test.ts`.
 - Undo behavior: `src/utils/undo.test.ts`.
 - Store/global sync behavior: `src/core/store.test.ts`.

@@ -330,6 +330,10 @@ should produce:
   older write but not the newest one (`write B → write C → undo to B`, then the
   echo of B), or another client's change from before them, the local edit stays
   dirty and the remaining writes are predicted on top of that snapshot.
+- A missing document in a snapshot that is matched with our own delete is not a
+  remote delete. A local copy is then an undo of that delete: it stays, takes
+  over later changes of other clients, and the next sync creates the document
+  again. Any other missing document was deleted remotely, and that delete wins.
 - A write that changes nothing the listener can see raises no snapshot. Firestore
   schedules a write's snapshot before the write settles, so a write that is
   still waiting one zero timeout after it settled is dropped from the list.
@@ -364,9 +368,13 @@ creations, and deletes, for documents and collections.
   rejected value, and a retry then produces no echo. Until a snapshot arrives,
   Firestate keeps the last view (`viewBeforeRejection`). A difference from that
   view counts as an edit too, and a successful retry settles against it.
-- A snapshot raised before the rejection can arrive after it and still show the
-  rejected value. Firestate takes the value out of `syncState` again, so this
-  late snapshot does not count as a save or clear the error.
+- A snapshot raised before the rollback can arrive after the rejection and still
+  show the rejected value, also when it reports another client's change. Until
+  the rollback arrives (`pendingRollbacks`), Firestate takes the value out of
+  each snapshot, so none of them counts as a save or clears the error.
+- Firestore schedules the rollback right after it rejects the promise. If a
+  rejected delete gets none within two zero timeouts, the document was already
+  gone, and the remote delete wins.
 - Deletes still win. An update whose document left the listener's view before
   the rejection is not restored. This includes a collection edit that moved its
   own document out of the query.

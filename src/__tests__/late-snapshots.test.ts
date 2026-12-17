@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach, afterEach, assert } from 'vitest'
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest'
 
 vi.mock('firebase/firestore', async () => {
     const actual =
@@ -9,40 +9,14 @@ vi.mock('firebase/firestore', async () => {
     return buildFirestoreMock(actual as unknown as Record<string, unknown>)
 })
 
-import { FieldPath } from 'firebase/firestore'
-import { createHarness, type CommitRecord, type Harness } from './test-harness'
+import { createHarness, type Harness } from './test-harness'
+import { openModel, type Data } from './snapshot-model'
 import { createCollectionSubscription } from '../core/collection'
-import { createDocumentSubscription } from '../core/document'
 import { createStore, type FirestateStore } from '../core/store'
-import { defineCollection, defineDocument } from '../registry/schema'
-import type { UpdateOptions } from '../types'
+import { defineCollection } from '../registry/schema'
 
-// Races between a write's result and its snapshot. Firestore raises a snapshot
-// for each change of the listener's view, in order, and delivers it later. The
-// steps of each test are the exact order of events: what the user does, which
-// write the server accepts or rejects (always the oldest), and when the next
-// raised snapshot is delivered.
-
-interface Data {
-    f: string
-    g: number
-}
-
-const fieldsOf = ({ fieldArgs, ops }: CommitRecord): Partial<Data> => {
-    const args = fieldArgs ?? ops?.[0]?.fieldArgs
-    assert(args)
-    const fields: Record<string, unknown> = {}
-    for (let i = 0; i < args.length; i += 2) {
-        const name = ['f', 'g'].find((key) =>
-            (args[i] as FieldPath).isEqual(new FieldPath(key))
-        )
-        assert(name)
-        fields[name] = args[i + 1]
-    }
-    return fields
-}
-
-const show = ({ f, g }: Data) => `${f}${g}`
+// Races between a write's result and its snapshot, in the exact order of events.
+// See snapshot-model.ts for the steps.
 
 let h: Harness
 let store: FirestateStore
@@ -61,116 +35,12 @@ afterEach(() => {
     vi.restoreAllMocks()
 })
 
-const onPushUndo = (
-    undo: () => void,
-    redo: () => void,
-    options?: UpdateOptions
-) => store.undoManager.push({ undo, redo, groupId: options?.undoGroupId })
-
-/** One document `X` at A0, on a server that raises snapshots as Firestore does. */
-const openOn = (kind: 'document' | 'collection') => {
-    const options = { store, onPushUndo }
-    const sub =
-        kind === 'document'
-            ? createDocumentSubscription({
-                  ...options,
-                  definition: defineDocument<Data>({
-                      collection: 'docs',
-                      id: 'X',
-                  }),
-              })
-            : createCollectionSubscription({
-                  ...options,
-                  definition: defineCollection<Data>({ path: 'docs' }),
-              })
-    stop = sub.stop
-    sub.load()
-
-    let server: Data = { f: 'A', g: 0 }
-    const raised: Data[] = []
-    const fire = (data: Data) =>
-        kind === 'document'
-            ? h.fireDocSnapshot(data)
-            : h.fireCollectionSnapshot({ X: data })
-    const data = () => {
-        const value = sub.getState().data as Data & Record<string, Data>
-        return kind === 'document' ? value : value.X!
-    }
-    fire(server)
-    let lastView = show(server)
-
-    const settle = async () => {
-        for (let i = 0; i < 5; i++) await h.flushMicrotasks()
-        const view = h
-            .pendingCommits()
-            .reduce<Data>(
-                (shown, write) => ({ ...shown, ...fieldsOf(write) }),
-                server
-            )
-        if (show(view) === lastView) return
-        lastView = show(view)
-        raised.push(view)
-    }
-    const oldest = () => {
-        const [write] = h.pendingCommits()
-        assert(write)
-        return write
-    }
-
-    const steps = {
-        edit: (diff: Partial<Data>) => {
-            const handle = sub.getHandle() as { update: (diff: object) => void }
-            handle.update(kind === 'document' ? diff : { X: diff })
-        },
-        undo: () => store.undoManager.undo(),
-        /** Returns what the write sends, or undefined when nothing is sent. */
-        save: async () => {
-            const count = h.commitCount()
-            void sub.sync()
-            await settle()
-            const write = h.pendingCommits().at(-1)
-            return h.commitCount() > count && write
-                ? fieldsOf(write)
-                : undefined
-        },
-        accept: async () => {
-            server = { ...server, ...fieldsOf(oldest()) }
-            h.resolveNextCommit()
-            await settle()
-        },
-        reject: async () => {
-            h.rejectNextCommit('permission-denied')
-            await settle()
-        },
-        /** Another client changes the document. */
-        remoteEdit: async (diff: Partial<Data>) => {
-            server = { ...server, ...diff }
-            await settle()
-        },
-        /** Deliver the oldest raised snapshot, which must show `expected`. */
-        deliver: (expected: string) => {
-            const next = raised.shift()
-            expect(next && show(next)).toBe(expected)
-            if (next) fire(next)
-        },
-    }
-    const state = () => {
-        const { isSynced, error } = sub.getState()
-        return { view: show(data()), isSynced, hasError: error !== undefined }
-    }
-    /** Accept and deliver all that is left, and save until nothing is sent. */
-    const finish = async () => {
-        do {
-            while (h.pendingCommits().length) await steps.accept()
-            for (const next of raised.splice(0)) fire(next)
-        } while (await steps.save())
-        return { ...state(), server: show(server) }
-    }
-    return { ...steps, state, finish }
-}
-
 describe.each(['document', 'collection'] as const)('%s', (kind) => {
-    const open = () => openOn(kind)
+    const open = () => {
+        const model = openModel(kind, store, h)
+        stop = model.stop
+        return model
+    }
 
     describe('a write is rejected before its late snapshot', () => {
         it('keeps an edit of two rejected writes while the undo is in flight', async () => {
@@ -286,6 +156,22 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             })
         })
 
+        it("keeps the edit when another client's change still shows it", async () => {
+            const t = open()
+            t.edit({ f: 'B' })
+            await t.save()
+            t.deliver('B0')
+            await t.remoteEdit({ g: 7 })
+            await t.reject()
+            const pending = { view: 'B7', isSynced: false, hasError: true }
+            // Raised before the rejection.
+            t.deliver('B7')
+            expect(t.state()).toEqual(pending)
+            t.deliver('A7')
+            expect(t.state()).toEqual(pending)
+            expect(await t.save()).toEqual({ f: 'B' })
+        })
+
         it('does not send a rejected edit again when a later save carried it', async () => {
             const t = open()
             t.edit({ g: 1 })
@@ -373,7 +259,7 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             await t.undo()
             t.deliver('C0')
             await t.save()
-            await store.undoManager.redo()
+            await t.redo()
             expect(await t.save()).toEqual({ f: 'C' })
             t.deliver('B0')
             expect(t.state()).toMatchObject({ view: 'C0', isSynced: false })
