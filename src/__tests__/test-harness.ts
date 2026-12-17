@@ -204,8 +204,18 @@ export const buildFirestoreMock = (
             onNext = args[2] as (snap: unknown) => void
             onError = (args[3] as (err: Error) => void) ?? (() => {})
         }
-        const unsubscribe = vi.fn()
-        bus.listeners.push({ ref, onNext, onError, unsubscribe })
+        let isActive = true
+        const unsubscribe = vi.fn(() => {
+            isActive = false
+        })
+        bus.listeners.push({
+            ref,
+            onNext: (snap) => {
+                if (isActive) onNext(snap)
+            },
+            onError,
+            unsubscribe,
+        })
         return unsubscribe
     }),
     onSnapshotsInSync: vi.fn((_firestore: unknown, next: () => void) => {

@@ -175,6 +175,20 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             expect(await t.finish()).toEqual(saved('-'))
         })
 
+        it('saves only what was asked when it stops before the snapshot', async () => {
+            const t = open()
+            t.remove()
+            await t.save()
+            await t.undo()
+            // The save of the undo waits, and the edit after it has no save yet.
+            expect(await t.save()).toBeUndefined()
+            t.edit({ f: 'B' })
+            t.stop()
+            await t.settle()
+            expect(h.commitCount()).toBe(2)
+            expect(t.server()).toBe('A0')
+        })
+
         it('restores the whole document over an older snapshot', async () => {
             const t = open()
             t.edit({ g: 1 })

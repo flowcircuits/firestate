@@ -360,5 +360,13 @@ export const openModel = (
         }
         return { ...state(), server: show(model.server().X) }
     }
-    return { ...steps, state, finish, stop: sub.stop }
+    return {
+        ...steps,
+        state,
+        finish,
+        /** Accept and deliver all that is left, without another save. */
+        settle: model.settle,
+        server: () => show(model.server().X),
+        stop: sub.stop,
+    }
 }

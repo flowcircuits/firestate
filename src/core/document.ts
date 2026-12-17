@@ -599,9 +599,11 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 submission,
                 write,
                 () => {
-                    // It repeats a write that was rejected since, so now its
+                    // After stop() no snapshot shows this write. Otherwise it
+                    // repeats a write that was rejected since, so now its
                     // result holds on its own.
-                    if (!state.viewBeforeRejection) return
+                    if (unsubscribeListener && !state.viewBeforeRejection)
+                        return
                     state.syncState = operations.apply(
                         state.syncState,
                         submission
@@ -796,6 +798,23 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         notify()
     }
 
+    // Save the current edits after `event`. stop() drops edits that nobody asked
+    // to save yet, so after it send only those from before the wait.
+    const syncAfter = async (event: Promise<void>): Promise<void> => {
+        const { localState, isSetOperation, isRestore } = state
+        await event
+        if (unsubscribeListener) return sync()
+        const dropped = {
+            localState: state.localState,
+            isSetOperation: state.isSetOperation,
+            isRestore: state.isRestore,
+        }
+        Object.assign(state, { localState, isSetOperation, isRestore })
+        const saved = sync()
+        Object.assign(state, dropped)
+        return saved
+    }
+
     const sync = async (): Promise<void> => {
         if (state.localState === undefined) {
             return
@@ -811,15 +830,13 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
                 ? findPendingDelete(state, (view) => view)
                 : undefined
         if (pendingDelete) {
-            await pendingDelete.whenShown
-            return sync()
+            return syncAfter(pendingDelete.whenShown)
         }
         // The same after its rejection, until the rollback has passed.
         const pendingRollback = state.pendingRollbacks.at(-1)
         const view = state.viewBeforeRejection
         if (pendingRollback && view && !view.data && state.isRestore) {
-            await pendingRollback.whenRolledBack
-            return sync()
+            return syncAfter(pendingRollback.whenRolledBack)
         }
         if (isEditUnchanged()) {
             dropEdit()

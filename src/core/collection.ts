@@ -802,6 +802,18 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         notify()
     }
 
+    // See document.ts.
+    const syncAfter = async (event: Promise<void>): Promise<void> => {
+        const { localState } = state
+        await event
+        if (unsubscribeListener) return sync()
+        const dropped = state.localState
+        state.localState = localState
+        const saved = sync()
+        state.localState = dropped
+        return saved
+    }
+
     const sync = async (): Promise<void> => {
         if (!state.localState) return
         // syncState is guaranteed defined here: every mutation that can set
@@ -828,8 +840,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 (view) => view[docId]
             )
             if (pendingDelete && docId in (pendingDelete.base ?? {})) {
-                await pendingDelete.whenShown
-                return sync()
+                return syncAfter(pendingDelete.whenShown)
             }
         }
 
@@ -844,8 +855,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                     !recreatedIds.has(docId)
             )
         if (pendingRollback && isRestoring) {
-            await pendingRollback.whenRolledBack
-            return sync()
+            return syncAfter(pendingRollback.whenRolledBack)
         }
 
         if (isEditUnchanged()) {
@@ -950,9 +960,11 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 submission,
                 send,
                 () => {
-                    // It repeats a write that was rejected since, so now its
+                    // After stop() no snapshot shows this write. Otherwise it
+                    // repeats a write that was rejected since, so now its
                     // result holds on its own.
-                    if (!state.viewBeforeRejection) return
+                    if (unsubscribeListener && !state.viewBeforeRejection)
+                        return
                     state.syncState = operations.apply(
                         state.syncState,
                         submission
