@@ -798,23 +798,6 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         notify()
     }
 
-    // Save the current edits after `event`. stop() drops edits that nobody asked
-    // to save yet, so after it send only those from before the wait.
-    const syncAfter = async (event: Promise<void>): Promise<void> => {
-        const { localState, isSetOperation, isRestore } = state
-        await event
-        if (unsubscribeListener) return sync()
-        const dropped = {
-            localState: state.localState,
-            isSetOperation: state.isSetOperation,
-            isRestore: state.isRestore,
-        }
-        Object.assign(state, { localState, isSetOperation, isRestore })
-        const saved = sync()
-        Object.assign(state, dropped)
-        return saved
-    }
-
     const sync = async (): Promise<void> => {
         if (state.localState === undefined) {
             return
@@ -824,19 +807,23 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         const expected = getExpected()
 
         // An undo of our delete creates the document again only if it was our
-        // delete. Wait until Firestore has shown who deleted it.
+        // delete. Wait until Firestore has shown who deleted it. When stop() comes
+        // first, this still saves the edits of that moment, because the caller
+        // asked for a save and an edit must not get lost.
         const pendingDelete =
             expected === undefined && state.isRestore
                 ? findPendingDelete(state, (view) => view)
                 : undefined
         if (pendingDelete) {
-            return syncAfter(pendingDelete.whenShown)
+            await pendingDelete.whenShown
+            return sync()
         }
         // The same after its rejection, until the rollback has passed.
         const pendingRollback = state.pendingRollbacks.at(-1)
         const view = state.viewBeforeRejection
         if (pendingRollback && view && !view.data && state.isRestore) {
-            return syncAfter(pendingRollback.whenRolledBack)
+            await pendingRollback.whenRolledBack
+            return sync()
         }
         if (isEditUnchanged()) {
             dropEdit()

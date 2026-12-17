@@ -175,18 +175,30 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             expect(await t.finish()).toEqual(saved('-'))
         })
 
-        it('saves only what was asked when it stops before the snapshot', async () => {
+        it('still saves the undo when it stops before the snapshot', async () => {
             const t = open()
             t.remove()
             await t.save()
             await t.undo()
-            // The save of the undo waits, and the edit after it has no save yet.
+            // Who deleted the document is not known yet, so this waits.
             expect(await t.save()).toBeUndefined()
-            t.edit({ f: 'B' })
             t.stop()
             await t.settle()
             expect(h.commitCount()).toBe(2)
             expect(t.server()).toBe('A0')
+        })
+
+        it('keeps a redo of the delete that was saved before it stops', async () => {
+            const t = open()
+            t.remove()
+            await t.save()
+            await t.undo()
+            await t.save()
+            await t.redo()
+            await t.save()
+            t.stop()
+            await t.settle()
+            expect(t.server()).toBe('-')
         })
 
         it('restores the whole document over an older snapshot', async () => {
@@ -535,6 +547,20 @@ describe('a collection batch with a delete and another document', () => {
         expect(t.data()).toEqual({ X: A })
         await t.save()
         expect(t.lastWrite()).toBeUndefined()
+    })
+
+    it("keeps another client's new document when it stops during a save", async () => {
+        const t = open()
+        await t.changeRemotely('Z', A)
+        t.sub.getHandle().remove('X')
+        await t.save()
+        await store.undoManager.undo()
+        await t.save()
+        t.model.deliverSnapshot()
+        expect(t.data()).toEqual({ X: A, Y: A, Z: A })
+        t.sub.stop()
+        await t.model.settle()
+        expect(t.model.server()).toMatchObject({ X: A, Y: A, Z: A })
     })
 
     it('follows a rollback of only one document', async () => {

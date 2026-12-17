@@ -802,18 +802,6 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         notify()
     }
 
-    // See document.ts.
-    const syncAfter = async (event: Promise<void>): Promise<void> => {
-        const { localState } = state
-        await event
-        if (unsubscribeListener) return sync()
-        const dropped = state.localState
-        state.localState = localState
-        const saved = sync()
-        state.localState = dropped
-        return saved
-    }
-
     const sync = async (): Promise<void> => {
         if (!state.localState) return
         // syncState is guaranteed defined here: every mutation that can set
@@ -840,7 +828,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                 (view) => view[docId]
             )
             if (pendingDelete && docId in (pendingDelete.base ?? {})) {
-                return syncAfter(pendingDelete.whenShown)
+                await pendingDelete.whenShown
+                return sync()
             }
         }
 
@@ -855,7 +844,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
                     !recreatedIds.has(docId)
             )
         if (pendingRollback && isRestoring) {
-            return syncAfter(pendingRollback.whenRolledBack)
+            await pendingRollback.whenRolledBack
+            return sync()
         }
 
         if (isEditUnchanged()) {
