@@ -30,7 +30,7 @@ import type {
     UndoManager,
     UndoManagerState,
 } from '../types'
-import { valuesEqualForNoOp } from '../utils/diff'
+import { valuesEqualForRender } from '../utils/diff'
 import type { FirestateStore } from '../core/store'
 import { buildCollectionQuery } from '../core/collection'
 import {
@@ -248,10 +248,10 @@ const defaultSelectionEqual = <TSelected>(
     dataEqual(a.data, b.data)
 
 // Default slice comparison: the same value-based no-op compare the subscription
-// itself uses (`valuesEqualForNoOp`), so an identity selector reproduces the
+// itself uses (`valuesEqualForRender`), so an identity selector reproduces the
 // pre-selector re-render behavior exactly, and a selector returning a fresh
 // object does not over-render.
-const defaultDataEqual = valuesEqualForNoOp as <TSelected>(
+const defaultDataEqual = valuesEqualForRender as <TSelected>(
     a: TSelected,
     b: TSelected
 ) => boolean

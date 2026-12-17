@@ -31,6 +31,7 @@ vi.mock('firebase/firestore', async () => {
     return buildFirestoreMock(actual as unknown as Record<string, unknown>)
 })
 
+import { Timestamp } from 'firebase/firestore'
 import { createElement, useState } from 'react'
 import { create, act, type ReactTestRenderer } from 'react-test-renderer'
 import { z } from 'zod'
@@ -53,6 +54,7 @@ import type {
 interface Doc extends FirestoreObject {
     name?: string
     age?: number
+    at?: Date | Timestamp
 }
 
 interface Item extends FirestoreObject {
@@ -214,6 +216,21 @@ describe('useDocument selector', () => {
         fire({ name: 'c', age: 2 })
         expect(renders).toBe(base + 1)
         expect(latest.data).toEqual({ name: 'c' })
+    })
+
+    it('re-renders when a saved Date comes back as a Timestamp', () => {
+        const date = new Date('2026-01-01T00:00:00Z')
+        const stored = Timestamp.fromDate(date)
+        mount({ selector: (s) => s.data?.at })
+        fire({ name: 'a' })
+        act(() => latest.update({ at: date }))
+        expect(latest.data).toBe(date)
+
+        fire({ name: 'a', at: stored })
+        expect(latest.data).toBe(stored)
+        const base = renders
+        act(() => latest.update({ at: new Date(date) }))
+        expect(renders).toBe(base)
     })
 
     it('does not re-render on a status change when the slice is constant', () => {

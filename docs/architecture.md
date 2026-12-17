@@ -223,7 +223,7 @@ Important details:
   subscription's cached `getState()`. An optional `selector` receives that state
   and returns the slice that drives re-renders; the hook routes through
   `useSyncExternalStoreWithSelector` and gates *purely* on that slice via
-  `isEqual` (default: the same `valuesEqualForNoOp` value compare the
+  `isEqual` (default: the same `valuesEqualForRender` value compare the
   subscription itself uses). A selected handle is re-wrapped to expose only the
   slice as `data` plus the writers and `ref`; the status fields
   (`isLoaded`/`error`/`isActive`) are omitted unless the selector reads them into
@@ -383,7 +383,10 @@ Collection sync uses a Firestore write batch:
 - removed fields become `deleteField()`
 - arrays are replaced as whole values
 - nested plain objects are recursively diffed
-- `Timestamp` values are compared and cloned specially
+- `Timestamp` and `Date` values are compared and cloned specially. Firestore
+  stores a `Date` as a `Timestamp`, so a `Date` and a `Timestamp` of exactly the
+  same instant are equal: the edit counts as saved and is not written again.
+  State then holds the stored `Timestamp`
 - `applyDiff` and `applyOverridesAtPaths` copy only the changed path
 - `replaceEqualDeep` reuses every equal subtree of the previous value
 - Firestore sentinels are preserved while flattening

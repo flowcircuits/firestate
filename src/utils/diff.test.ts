@@ -29,7 +29,9 @@ import {
     freezeDeepInDevelopment,
     replaceEqualDeep,
     valuesEqualForNoOp,
+    valuesEqualForRender,
 } from './diff'
+import type { FirestoreObject } from '../types'
 
 describe('diff utilities', () => {
     describe('isDeepEqual', () => {
@@ -613,6 +615,90 @@ describe('diff utilities', () => {
 
             expect(diff).toEqual({ name: 'new' })
             expect('createdAt' in diff).toBe(false)
+        })
+    })
+
+    // Firestore stores a Date as a Timestamp of the same instant.
+    describe('Date and Timestamp', () => {
+        const millis = Date.UTC(2026, 0, 1) + 123
+        const date = new Date(millis)
+        const timestamp = Timestamp.fromMillis(millis)
+        const oneNanosecondLater = new Timestamp(
+            timestamp.seconds,
+            timestamp.nanoseconds + 1
+        )
+
+        it.each([
+            ['Timestamp', timestamp],
+            ['Date', new Date(millis)],
+        ])('compares a Date with an equal %s as equal', (_, same) => {
+            for (const [a, b] of [
+                [date, same],
+                [same, date],
+            ]) {
+                expect(isDeepEqual(a, b)).toBe(true)
+                expect(isDeepEqual({ m: [a] }, { m: [b] })).toBe(true)
+                expect(valuesEqualForNoOp({ m: [a] }, { m: [b] })).toBe(true)
+                expect(
+                    computeDiff({ at: a, m: { at: a } }, { at: b, m: { at: b } })
+                ).toEqual({})
+            }
+        })
+
+        it.each([
+            ['a Timestamp one nanosecond later', oneNanosecondLater],
+            ['a Date one millisecond later', new Date(millis + 1)],
+            ['the same number', millis],
+            ['null', null],
+            ['undefined', undefined],
+            ['an empty map', {}],
+            ['a serverTimestamp()', serverTimestamp()],
+            ['an invalid Date', new Date(NaN)],
+        ])('compares a Date with %s as different', (_, other) => {
+            for (const [a, b] of [
+                [date, other],
+                [other, date],
+            ]) {
+                expect(isDeepEqual(a, b)).toBe(false)
+                expect(valuesEqualForNoOp(a, b)).toBe(false)
+            }
+            expect(computeDiff({ at: other }, { at: date })).toEqual({
+                at: date,
+            })
+        })
+
+        it('compares a Date before 1970', () => {
+            const old = new Date(-1)
+            expect(isDeepEqual(old, Timestamp.fromDate(old))).toBe(true)
+            expect(isDeepEqual(old, Timestamp.fromMillis(1))).toBe(false)
+        })
+
+        it('keeps the stored Timestamp when an equal Date is applied', () => {
+            const state = { at: timestamp, list: [timestamp] }
+            expect(applyDiff(state, { at: date, list: [date] })).toBe(state)
+            expect(applyDiff({ at: oneNanosecondLater }, { at: date })).toEqual({
+                at: date,
+            })
+        })
+
+        it('tells a render the Date became a Timestamp', () => {
+            expect(valuesEqualForRender([date], [timestamp])).toBe(false)
+            expect(valuesEqualForRender([date], [new Date(millis)])).toBe(true)
+            expect(replaceEqualDeep({ at: date }, { at: timestamp }).at).toBe(
+                timestamp
+            )
+        })
+
+        it('clones a Date as a Date', () => {
+            const source = { at: date, list: [date] }
+            const clone = deepClone(source)
+            expect(clone).toEqual(source)
+            expect(clone.at).not.toBe(date)
+            expect(replaceEqualDeep(source, clone)).toBe(source)
+            expect(mergeDiffs<FirestoreObject>(source, { name: 'b' })).toEqual({
+                ...source,
+                name: 'b',
+            })
         })
     })
 
