@@ -80,6 +80,21 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             expect(await t.finish()).toEqual(saved('B0'))
         })
 
+        it('keeps the undo of an edit and a delete that are both in flight', async () => {
+            const t = open()
+            t.edit({ f: 'B' })
+            await t.save()
+            t.remove()
+            await t.save()
+            await t.undo()
+            await t.undo()
+            t.deliver('B0')
+            t.deliver('-')
+            expect(t.state()).toMatchObject({ view: 'A0', isSynced: false })
+            expect(await t.save()).toBe('set A0')
+            expect(await t.finish()).toEqual(saved('A0'))
+        })
+
         it('keeps the undo of a second delete', async () => {
             const t = open()
             t.remove()
