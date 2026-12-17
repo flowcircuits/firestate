@@ -10,7 +10,7 @@ vi.mock('firebase/firestore', async () => {
 })
 
 import { FieldPath, Timestamp } from 'firebase/firestore'
-import { createHarness, type Harness } from './test-harness'
+import { createHarness, type Harness, type SnapMeta } from './test-harness'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
 import { createStore, type FirestateStore } from '../core/store'
@@ -51,7 +51,8 @@ const openDocument = (autosave: number) => {
     sub.load()
     return {
         sub,
-        snapshot: (data: Data | null) => h.fireDocSnapshot(data),
+        snapshot: (data: Data | null, meta?: SnapMeta) =>
+            h.fireDocSnapshot(data, meta),
         update: (diff: Partial<Data>) => sub.getHandle().update(diff),
         write: (data: Data) => sub.getHandle().set(data),
         data: () => sub.getState().data,
@@ -66,8 +67,8 @@ const openCollection = (autosave: number) => {
     sub.load()
     return {
         sub,
-        snapshot: (data: Data | null) =>
-            h.fireCollectionSnapshot(data ? { X: data } : {}),
+        snapshot: (data: Data | null, meta?: SnapMeta) =>
+            h.fireCollectionSnapshot(data ? { X: data } : {}, meta),
         update: (diff: Partial<Data>) => sub.getHandle().update({ X: diff }),
         write: (data: Data) => void sub.getHandle().add('X', data),
         data: () => sub.getState().data.X,
@@ -338,7 +339,11 @@ describe.each([
             await flush()
             t.update({ at: form(march) })
 
-            t.snapshot({ at: Timestamp.fromDate(march), name: 'a' })
+            // Raised by the other user before our write.
+            t.snapshot(
+                { at: Timestamp.fromDate(march), name: 'a' },
+                { raisedBy: 'other' }
+            )
             t.snapshot({ at: Timestamp.fromDate(february), name: 'a' })
             expect(t.sub.getState().isSynced).toBe(false)
             void t.sub.sync()

@@ -386,8 +386,9 @@ export const withSharedTransforms = <T extends FirestoreObject>(
 
 /**
  * Whether a snapshot can hold another value than the one written: a transform
- * sentinel, a `Date` (stored as a `Timestamp`), or a value without `.isEqual`
- * such as a `DocumentReference`. An array is when one of its items is.
+ * sentinel, or a value without `.isEqual` such as a `DocumentReference`. An
+ * array is when one of its items is. A `Date` is stored as a `Timestamp`, but
+ * it compares exactly with one (`isSameInstant`), so it is not on this list.
  */
 const isStoredDifferently = (value: unknown): boolean => {
     if (value instanceof FieldValue) return true
@@ -396,7 +397,10 @@ const isStoredDifferently = (value: unknown): boolean => {
         return Object.values(value).some(isStoredDifferently)
     }
     return (
-        value !== null && typeof value === 'object' && !isFirestoreOpaque(value)
+        value !== null &&
+        typeof value === 'object' &&
+        !(value instanceof Date) &&
+        !isFirestoreOpaque(value)
     )
 }
 

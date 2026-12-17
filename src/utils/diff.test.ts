@@ -28,6 +28,7 @@ import {
     dropCommittedSentinels,
     freezeDeepInDevelopment,
     replaceEqualDeep,
+    revertChange,
     valuesEqualForNoOp,
     valuesEqualForRender,
 } from './diff'
@@ -688,6 +689,21 @@ describe('diff utilities', () => {
                 timestamp
             )
         })
+
+        it.each([
+            ['Date', (ms: number) => new Date(ms)],
+            ['Timestamp', (ms: number) => Timestamp.fromMillis(ms)],
+        ])(
+            'takes back a rejected %s only where the view shows it',
+            (_, form) => {
+                const before = { at: Timestamp.fromMillis(1000) }
+                const after = { at: form(2000) }
+                const shown = { at: Timestamp.fromMillis(2000) }
+                const other = { at: Timestamp.fromMillis(3000) }
+                expect(revertChange(shown, before, after, true)).toEqual(before)
+                expect(revertChange(other, before, after, true)).toEqual(other)
+            }
+        )
 
         it('clones a Date as a Date', () => {
             const source = { at: date, list: [date] }
