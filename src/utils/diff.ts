@@ -1,5 +1,6 @@
 import {
     deleteField,
+    DocumentReference,
     FieldPath,
     FieldValue,
     serverTimestamp,
@@ -22,9 +23,10 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
  * Check if a value is a Firestore opaque type: a FieldValue sentinel
  * (`serverTimestamp`, `deleteField`, `increment`, `arrayUnion`,
  * `arrayRemove`, …) or a value type the SDK ships with its own identity
- * semantics (`Timestamp`, `DocumentReference`, `GeoPoint`, `Bytes`,
- * `VectorValue`). They all expose `.isEqual()` and have a non-plain
- * prototype.
+ * semantics (`Timestamp`, `GeoPoint`, `Bytes`, `VectorValue`). They all
+ * expose `.isEqual()` and have a non-plain prototype. A `DocumentReference`
+ * from the modular SDK has no `.isEqual()`, so this returns `false` for it;
+ * {@link deepClone} recognizes it by class.
  *
  * The diff / clone pipeline must treat these as **opaque**: never iterate
  * their keys, never substitute their values, never compare them by `===`.
@@ -496,7 +498,9 @@ export const deepClone = <T>(value: T): T => {
         return value
     }
 
-    if (isFirestoreOpaque(value)) {
+    // A modular DocumentReference has no `.isEqual`, so isFirestoreOpaque
+    // misses it. Walking its keys would recurse through the SDK's internals.
+    if (isFirestoreOpaque(value) || value instanceof DocumentReference) {
         return value
     }
 

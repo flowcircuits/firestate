@@ -262,6 +262,8 @@ Add or update focused tests near the behavior being changed:
 - Diff behavior: `src/utils/diff.test.ts`.
 - Structural sharing and dev-mode freezing (identity across edits, snapshots,
   and rebases): `src/__tests__/structural-sharing.test.ts`.
+- Documents that hold a `DocumentReference`:
+  `src/__tests__/document-reference.test.ts`.
 - Rejected writes and retry: `src/__tests__/rejected-write.test.ts`.
 - Overlapping writes and late snapshots: `src/__tests__/inflight-edit.test.ts`,
   `src/__tests__/overlapping-writes.test.ts`, and
