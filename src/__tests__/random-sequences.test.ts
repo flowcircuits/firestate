@@ -22,6 +22,12 @@ vi.mock('firebase/firestore', async () => {
 
 import { FieldPath } from 'firebase/firestore'
 import { createHarness, type BatchOp, type CommitRecord } from './test-harness'
+import {
+    createSnapshotQueue,
+    installTaskQueue,
+    runAllTasks,
+    uninstallTaskQueue,
+} from './snapshot-model'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
 import { createStore } from '../core/store'
@@ -120,11 +126,11 @@ const run = async (
 
     const ids = kind === 'document' ? ['X'] : ['X', 'Y']
     let server: Docs = Object.fromEntries(ids.map((id) => [id, { f: 0, g: 0 }]))
-    const raised: Docs[] = []
     const fire = (docs: Docs) =>
         kind === 'document'
             ? h.fireDocSnapshot(docs.X ?? null)
             : h.fireCollectionSnapshot(docs)
+    const snapshots = createSnapshotQueue(fire)
     const shown = (): Docs => {
         const { data } = sub.getState()
         if (kind === 'collection') return data as Docs
@@ -137,7 +143,7 @@ const run = async (
             .reduce((docs, commit) => apply(docs, commit) ?? docs, server)
         if (serialize(view) === lastView) return
         lastView = serialize(view)
-        raised.push(view)
+        snapshots.raise(view)
     }
     const flush = async () => {
         for (let i = 0; i < 6; i++) await h.flushMicrotasks()
@@ -159,9 +165,6 @@ const run = async (
         }
         await flush()
         raise()
-    }
-    const deliverAll = () => {
-        for (const docs of raised.splice(0)) fire(docs)
     }
     fire(server)
 
@@ -235,10 +238,8 @@ const run = async (
             log.push('save')
             await save()
         } else if (action < 0.8) {
-            const docs = raised.shift()
-            if (!docs) continue
-            log.push(`deliver ${serialize(docs)}`)
-            fire(docs)
+            const docs = snapshots.deliverNext()
+            if (docs) log.push(`deliver ${serialize(docs)}`)
         } else if (action < 0.92) {
             const accepts = !options.rejects || random() < 0.6
             log.push(accepts ? 'accept' : 'reject')
@@ -267,16 +268,15 @@ const run = async (
 
     // Accept and deliver all that is left, and save until nothing is sent.
     for (let round = 0; round < 12; round++) {
-        deliverAll()
+        runAllTasks()
         while (h.pendingCommits().length) {
             await settleOldest(true)
-            deliverAll()
+            runAllTasks()
         }
-        await new Promise((resolve) => setTimeout(resolve, 1))
         if (sub.getState().isSynced) break
         await save()
     }
-    deliverAll()
+    runAllTasks()
 
     const problems: string[] = []
     for (const id of ids) {
@@ -315,12 +315,14 @@ const run = async (
 }
 
 beforeEach(() => {
+    installTaskQueue()
     vi.spyOn(console, 'error').mockImplementation(() => {})
     vi.spyOn(console, 'warn').mockImplementation(() => {})
 })
 
 afterEach(() => {
     vi.restoreAllMocks()
+    uninstallTaskQueue()
 })
 
 const groups: Record<string, Options> = {

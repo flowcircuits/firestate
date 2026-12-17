@@ -46,6 +46,12 @@ export interface OutstandingWrite<T> extends WriteChange<T> {
     /** Whether a snapshot has shown this write. */
     reported: boolean
     /**
+     * Whether every snapshot raised before this write has been delivered.
+     * Firestore delivers each with a zero timeout, so a zero timeout set when
+     * this write is submitted runs after those and before its own snapshot.
+     */
+    isNextToShow: boolean
+    /**
      * What the listener shows before and after this write (`undefined` is a
      * missing document), on top of the older writes it has not shown yet.
      */
@@ -185,12 +191,16 @@ export const trackWrite = <T extends FirestoreObject>(
     const tracked: OutstandingWrite<T> = {
         ...change,
         reported: false,
+        isNextToShow: false,
         predicted: {
             before: expected,
             after: operations.apply(expected, change),
         },
         rejections: [],
     }
+    setTimeout(() => {
+        tracked.isNextToShow = true
+    }, 0)
     lists.unreportedWrites.push(tracked)
     lists.outstandingWrites.push(tracked)
     return tracked
@@ -413,7 +423,8 @@ export const matchSnapshot = <T extends FirestoreObject>(
 
 /**
  * Whether one of `writes` deleted the document that `select` picks. `previous`
- * also has it when the rejection of an older delete left this one to do it.
+ * also has it when the rejection of an older delete left this one to do it. A
+ * snapshot from before the write is another client's delete of that document.
  */
 export const isDeletedBy = <T, D>(
     writes: ReadonlyArray<OutstandingWrite<T>>,
@@ -422,8 +433,10 @@ export const isDeletedBy = <T, D>(
     const has = (view: T | undefined) =>
         view !== undefined && select(view) !== undefined
     return writes.some(
-        ({ predicted, previous }) =>
-            !has(predicted.after) && (has(predicted.before) || has(previous))
+        ({ predicted, previous, isNextToShow }) =>
+            isNextToShow &&
+            !has(predicted.after) &&
+            (has(predicted.before) || has(previous))
     )
 }
 

@@ -661,8 +661,10 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             if (!unsubscribeListener || state.viewBeforeRejection !== shown) {
                 return
             }
-            state.syncState = withoutDocs(state.syncState, restored)
-            state.localState = withoutDocs(state.localState, restored)
+            // add() may have replaced one since, which is a creation.
+            const gone = restored.filter((id) => id in (state.syncState ?? {}))
+            state.syncState = withoutDocs(state.syncState, gone)
+            state.localState = withoutDocs(state.localState, gone)
             if (isEditUnchanged()) dropEdit()
             else notify()
         })

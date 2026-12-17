@@ -10,7 +10,13 @@ vi.mock('firebase/firestore', async () => {
 })
 
 import { createHarness, type Harness } from './test-harness'
-import { openModel, type Data } from './snapshot-model'
+import {
+    installTaskQueue,
+    openModel,
+    runAllTasks,
+    uninstallTaskQueue,
+    type Data,
+} from './snapshot-model'
 import { createCollectionSubscription } from '../core/collection'
 import { createStore, type FirestateStore } from '../core/store'
 import { defineCollection } from '../registry/schema'
@@ -23,6 +29,7 @@ let store: FirestateStore
 let stop: () => void
 
 beforeEach(() => {
+    installTaskQueue()
     vi.clearAllMocks()
     // Rejected writes log their error; the assertions cover the outcome.
     vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -33,6 +40,7 @@ beforeEach(() => {
 afterEach(() => {
     stop()
     vi.restoreAllMocks()
+    uninstallTaskQueue()
 })
 
 describe.each(['document', 'collection'] as const)('%s', (kind) => {
@@ -304,7 +312,7 @@ it('settles at once when a write moves its document out of the query', async () 
 
     h.rejectNextCommit('permission-denied')
     for (let i = 0; i < 5; i++) await h.flushMicrotasks()
-    await new Promise((resolve) => setTimeout(resolve))
+    runAllTasks()
     expect(sub.getState().isSynced).toBe(true)
     expect(sub.getState().error).toBeDefined()
 })

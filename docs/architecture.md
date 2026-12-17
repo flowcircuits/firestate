@@ -334,6 +334,8 @@ should produce:
   remote delete. A local copy is then an undo of that delete: it stays, takes
   over later changes of other clients, and the next sync creates the document
   again. Any other missing document was deleted remotely, and that delete wins.
+  A snapshot delivered before a zero timeout set at submission was raised before
+  the write, so it never shows our own delete.
 - A write that changes nothing the listener can see raises no snapshot. Firestore
   schedules a write's snapshot before the write settles, so a write that is
   still waiting one zero timeout after it settled is dropped from the list.

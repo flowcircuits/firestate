@@ -6,15 +6,58 @@
  * the server accepts or rejects (always the oldest), what another client does,
  * and when the next raised snapshot is delivered.
  *
- * The test file must mock `firebase/firestore` with `buildFirestoreMock`.
+ * The test file must mock `firebase/firestore` with `buildFirestoreMock`, and
+ * call `installTaskQueue` before each test.
  */
-import { assert, expect } from 'vitest'
+import { assert, expect, vi } from 'vitest'
 import { FieldPath } from 'firebase/firestore'
 import type { CommitRecord, Harness } from './test-harness'
 import { createCollectionSubscription } from '../core/collection'
 import { createDocumentSubscription } from '../core/document'
 import type { FirestateStore } from '../core/store'
 import { defineCollection, defineDocument } from '../registry/schema'
+
+let tasks: (() => void)[] = []
+
+/**
+ * Replace `setTimeout` with a queue, so a test decides when the next task runs.
+ * Firestore delivers each raised snapshot with a zero timeout, and every timer
+ * Firestate sets for a write has no delay either, so first in is first out.
+ */
+export const installTaskQueue = () => {
+    tasks = []
+    vi.stubGlobal('setTimeout', (task: () => void) => {
+        tasks.push(task)
+        return task
+    })
+    vi.stubGlobal('clearTimeout', (task: () => void) => {
+        tasks = tasks.filter((other) => other !== task)
+    })
+}
+
+export const uninstallTaskQueue = () => vi.unstubAllGlobals()
+
+export const runAllTasks = () => {
+    while (tasks.length) tasks.shift()!()
+}
+
+/** The snapshots Firestore has raised and not delivered, oldest first. */
+export const createSnapshotQueue = <T>(fire: (snapshot: T) => void) => {
+    const raised: T[] = []
+    return {
+        raise: (snapshot: T) => {
+            raised.push(snapshot)
+            setTimeout(() => fire(raised.shift()!), 0)
+        },
+        /** Run tasks up to the delivery of the oldest one, and return it. */
+        deliverNext: (): T | undefined => {
+            const next = raised[0]
+            const count = raised.length
+            while (count > 0 && raised.length === count) tasks.shift()!()
+            return next
+        },
+    }
+}
 
 export interface Data {
     f: string
@@ -81,11 +124,11 @@ export const openModel = (
     sub.load()
 
     let server: Stored = { f: 'A', g: 0 }
-    const raised: Stored[] = []
     const fire = (data: Stored) =>
         kind === 'document'
             ? h.fireDocSnapshot(data)
             : h.fireCollectionSnapshot(data ? { X: data } : {})
+    const snapshots = createSnapshotQueue(fire)
     fire(server)
     let lastView = show(server)
 
@@ -97,7 +140,7 @@ export const openModel = (
         }, server)
         if (show(view) === lastView) return
         lastView = show(view)
-        raised.push(view)
+        snapshots.raise(view)
     }
     const state = () => {
         const { data, isSynced, error } = sub.getState()
@@ -159,23 +202,19 @@ export const openModel = (
         },
         /** Deliver the oldest raised snapshot, which must show `expected`. */
         deliver: (expected: string) => {
-            const next = raised.shift()
+            const next = snapshots.deliverNext()
             expect(next === undefined ? 'none' : show(next)).toBe(expected)
-            if (next !== undefined) fire(next)
         },
-        /** Wait until Firestore has delivered everything it raised. */
-        nextTasks: async () => {
-            for (let i = 0; i < 3; i++) {
-                await new Promise((resolve) => setTimeout(resolve))
-            }
+        /** Deliver everything Firestore raised, and let all timers run. */
+        runTimers: () => {
+            runAllTasks()
         },
     }
     /** Accept and deliver all that is left, and save until nothing is sent. */
     const finish = async () => {
         for (let round = 0; round < 10; round++) {
             while (h.pendingCommits().length) await steps.accept()
-            for (const next of raised.splice(0)) fire(next)
-            await steps.nextTasks()
+            steps.runTimers()
             if (!(await steps.save())) break
         }
         return { ...state(), server: show(server) }

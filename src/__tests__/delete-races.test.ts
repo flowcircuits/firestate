@@ -10,7 +10,14 @@ vi.mock('firebase/firestore', async () => {
 })
 
 import { createHarness, type Harness } from './test-harness'
-import { openModel, type Data } from './snapshot-model'
+import {
+    createSnapshotQueue,
+    installTaskQueue,
+    openModel,
+    runAllTasks,
+    uninstallTaskQueue,
+    type Data,
+} from './snapshot-model'
 import { createCollectionSubscription } from '../core/collection'
 import { createStore, type FirestateStore } from '../core/store'
 import { defineCollection } from '../registry/schema'
@@ -24,6 +31,7 @@ let store: FirestateStore
 let stop: () => void
 
 beforeEach(() => {
+    installTaskQueue()
     vi.clearAllMocks()
     vi.spyOn(console, 'error').mockImplementation(() => {})
     store = createStore({ firestore: {} as never, autosave: 0 })
@@ -33,6 +41,7 @@ beforeEach(() => {
 afterEach(() => {
     stop()
     vi.restoreAllMocks()
+    uninstallTaskQueue()
 })
 
 const saved = (value: string) => ({
@@ -207,7 +216,7 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
                 t.edit({ f: 'B' })
                 await t.save()
                 if (order === 'before') t.deliver('-')
-                await t.nextTasks()
+                t.runTimers()
                 expect(t.state().view).toBe('-')
                 expect(await t.finish()).toMatchObject({
                     view: '-',
@@ -230,6 +239,19 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             expect(await t.finish()).toMatchObject({ view: '-', server: '-' })
         })
 
+        it('wins over the undo of our own later delete', async () => {
+            const t = open()
+            await t.remoteDelete()
+            t.remove()
+            await t.save()
+            await t.undo()
+            t.edit({ f: 'B' })
+            t.deliver('-')
+            expect(t.state()).toMatchObject({ view: '-', isSynced: true })
+            expect(await t.save()).toBeUndefined()
+            expect(await t.finish()).toMatchObject({ view: '-', server: '-' })
+        })
+
         it('settles our own delete of the same document', async () => {
             const t = open()
             await t.remoteDelete()
@@ -237,7 +259,7 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             await t.save()
             t.deliver('-')
             await t.accept()
-            await t.nextTasks()
+            t.runTimers()
             expect(t.state()).toEqual({
                 view: '-',
                 isSynced: true,
@@ -279,11 +301,16 @@ describe('a collection batch with a delete and another document', () => {
             void sub.sync()
             await flush()
         }
-        return { sub, save }
+        const snapshots = createSnapshotQueue(h.fireCollectionSnapshot)
+        const deliver = (docs: Record<string, Data>) => {
+            snapshots.raise(docs)
+            snapshots.deliverNext()
+        }
+        return { sub, save, deliver, snapshots }
     }
 
     it('creates a document again when the rejected batch repeated its delete', async () => {
-        const { sub, save } = open()
+        const { sub, save, deliver } = open()
         sub.getHandle().remove('Y')
         await save()
         // Another client deletes X, so the next batch fails.
@@ -291,8 +318,8 @@ describe('a collection batch with a delete and another document', () => {
         await save()
         await store.undoManager.undo()
         await store.undoManager.undo()
-        h.fireCollectionSnapshot({ X: A })
-        h.fireCollectionSnapshot({})
+        deliver({ X: A })
+        deliver({})
         h.resolveNextCommit()
         await flush()
         h.rejectNextCommit('not-found')
@@ -306,37 +333,56 @@ describe('a collection batch with a delete and another document', () => {
     })
 
     it('keeps an undo when a later batch repeats the rejected delete', async () => {
-        const { sub, save } = open()
+        const { sub, save, snapshots } = open()
         sub.getHandle().remove('Y')
         await save()
+        snapshots.raise({ X: A })
         sub.getHandle().update({ X: { f: 'B' } })
         await save()
         expect(h.pendingCommits().at(-1)?.ops).toMatchObject([
             { type: 'update', ref: { id: 'X' } },
             { type: 'delete', ref: { id: 'Y' } },
         ])
-        h.fireCollectionSnapshot({ X: A })
+        snapshots.raise({ X: B })
+        snapshots.deliverNext()
         h.rejectNextCommit('permission-denied')
         await flush()
         h.resolveNextCommit()
         await flush()
         await store.undoManager.undo()
         await store.undoManager.undo()
-        h.fireCollectionSnapshot({ X: B })
+        snapshots.deliverNext()
         expect(sub.getState().data).toMatchObject({ X: A, Y: A })
         expect(sub.getState().isSynced).toBe(false)
     })
 
+    it('creates a document that was added again after a rejected delete', async () => {
+        const { sub, save, deliver } = open()
+        sub.getHandle().remove('Y')
+        await save()
+        deliver({ X: A })
+        // Another client deleted Y first, so no rollback follows.
+        h.rejectNextCommit('permission-denied')
+        await flush()
+        sub.getHandle().add('Y', B)
+        runAllTasks()
+        expect(sub.getState().data).toMatchObject({ Y: B })
+        await save()
+        expect(h.pendingCommits().at(-1)?.ops).toMatchObject([
+            { type: 'set', ref: { id: 'Y' }, data: B },
+        ])
+    })
+
     it('follows a rollback of only one document', async () => {
-        const { sub, save } = open()
+        const { sub, save, deliver } = open()
         sub.getHandle().update({ X: { f: 'B' } })
         sub.getHandle().remove('Y')
         await save()
-        h.fireCollectionSnapshot({ X: B })
+        deliver({ X: B })
         h.rejectNextCommit('not-found')
         await flush()
         // Y was already gone, so the rollback changes only X.
-        h.fireCollectionSnapshot({ X: A })
+        deliver({ X: A })
         expect(sub.getState().data).toMatchObject({ X: B })
         expect(sub.getState().isSynced).toBe(false)
         expect(sub.getState().error).toBeDefined()
