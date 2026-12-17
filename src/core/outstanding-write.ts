@@ -8,6 +8,7 @@ import {
     isDiffEmpty,
     mergeDiffs,
     revertChange,
+    sharesPath,
     showsChange,
     withSharedTransforms,
 } from '../utils/diff'
@@ -247,8 +248,11 @@ const showsPayload = <T extends FirestoreObject>(
 /**
  * How many of the `unreported` writes `snapshot` shows. Snapshots arrive in
  * submission order, so a snapshot that does not show the first write shows none
- * of them, unless that write may have changed nothing. It can show several,
- * because such writes raise no snapshot of their own.
+ * of them. It can show several, because a write that changes nothing raises no
+ * snapshot of its own.
+ *
+ * Whether a transform changed anything is unknown. One that the snapshot does
+ * not show is passed over only when a later write is visible on other paths.
  */
 const countShownWrites = <T extends FirestoreObject>(
     unreported: ReadonlyArray<OutstandingWrite<T>>,
@@ -257,6 +261,7 @@ const countShownWrites = <T extends FirestoreObject>(
     let count = 0
     // Every path the writes so far changed, with its latest value.
     let total: Record<string, unknown> = {}
+    let passedOver: Record<string, unknown> = {}
 
     for (const [index, write] of unreported.entries()) {
         const { before = {}, after } = write.predicted
@@ -267,12 +272,23 @@ const countShownWrites = <T extends FirestoreObject>(
 
         const added = computeDiff<FirestoreObject>(before, after)
         total = mergeDiffs(total, added)
-        const isShown = isDiffEmpty(added)
-            ? count > 0 || showsPayload(snapshot, write)
-            : showsChange(snapshot, before, added) &&
-              showsChange(snapshot, before, total)
-        if (isShown) count = index + 1
-        else if (isDiffEmpty(added) || !canChangeNothing(added)) break
+        if (isDiffEmpty(added)) {
+            // After a transform in doubt, this says nothing.
+            if (!isDiffEmpty(passedOver)) continue
+            if (count === 0 && !showsPayload(snapshot, write)) break
+            count = index + 1
+        } else if (
+            showsChange(snapshot, before, added) &&
+            showsChange(snapshot, before, total)
+        ) {
+            if (sharesPath(passedOver, added)) break
+            count = index + 1
+            passedOver = {}
+        } else if (canChangeNothing(added)) {
+            passedOver = mergeDiffs(passedOver, added)
+        } else {
+            break
+        }
     }
     return count
 }

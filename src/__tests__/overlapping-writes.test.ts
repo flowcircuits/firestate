@@ -281,6 +281,16 @@ describe.each([
         expect(t.sub.getState().isSynced).toBe(true)
     })
 
+    it('waits for the echo of an increment when a newer write masks it', async () => {
+        const t = await start({ g: 1 }, { g: increment(1) }, { g: 1 })
+        t.update({ g: 2 })
+        for (const g of [1, 2, 1]) {
+            t.snapshot({ f: 'A', g })
+            expect(t.data()).toEqual({ f: 'A', g: 2 })
+            expect(t.sub.getState().isSynced).toBe(false)
+        }
+    })
+
     it('is synced after both echoes when nothing was undone', async () => {
         const t = await start({ f: 'B' }, { f: 'C' })
         t.snapshot(B)

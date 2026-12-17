@@ -361,6 +361,19 @@ export const canChangeNothing = (diff: Record<string, unknown>): boolean =>
             : !isDeleteField(value) && isStoredDifferently(value)
     )
 
+/** Whether two diffs change a common path. @internal */
+export const sharesPath = (
+    a: Record<string, unknown>,
+    b: Record<string, unknown>
+): boolean =>
+    Object.entries(a).some(([key, value]) => {
+        if (!(key in b)) return false
+        const other = b[key]
+        return isPlainObject(value) && isPlainObject(other)
+            ? sharesPath(value, other)
+            : true
+    })
+
 /**
  * Whether `snapshot` shows `diff`, a change to `before`.
  *
