@@ -221,6 +221,26 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             expect(t.isListening()).toBe(false)
         })
 
+        it.each(['before', 'after'])(
+            'reports a change after stop() once it starts again %s it is detached',
+            async (when) => {
+                const t = open()
+                await t.remoteEdit({ g: 7 })
+                t.remove()
+                await t.save()
+                await t.undo()
+                const views = t.watch()
+                t.stop()
+                t.deliver('A7')
+                if (when === 'after') await t.settle()
+                expect(views).toEqual([])
+                expect(t.isListening()).toBe(when === 'before')
+                t.load()
+                expect(views).toEqual(['A7'])
+                expect(store.isSynced).toBe(false)
+            }
+        )
+
         it('keeps a redo of the delete that was saved before it stops', async () => {
             const t = open()
             t.remove()

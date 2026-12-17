@@ -368,6 +368,12 @@ export const openModel = (
         settle: model.settle,
         server: () => show(model.server().X),
         load: sub.load,
+        /** The views a subscriber gets through its callback. */
+        watch: () => {
+            const views: string[] = []
+            sub.subscribe(() => views.push(state().view))
+            return views
+        },
         stop: sub.stop,
         /** Whether the Firestore listener is still attached. */
         isListening: () => h.isListening(),

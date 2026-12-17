@@ -265,6 +265,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     // See document.ts.
     let isStopped = false
     let isListenerEnded = false
+    let hasMissedSnapshot = false
     // Documents that add() created again after a local delete. Unlike an undo of
     // that delete, they do not give way to another client's delete.
     const recreatedIds = new Set<string>()
@@ -345,6 +346,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     }
 
     const notifySubscribers = () => {
+        hasMissedSnapshot = false
         const publicState = getState()
         subscribers.forEach((fn) => fn(publicState))
     }
@@ -361,8 +363,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const snapshotBatcher = getSnapshotBatcher(store)
 
     const notifySnapshot = () => {
-        if (publishState() && !isStopped)
-            snapshotBatcher.publishSnapshot(notifySubscribers)
+        if (!publishState()) return
+        if (isStopped) hasMissedSnapshot = true
+        else snapshotBatcher.publishSnapshot(notifySubscribers)
     }
 
     // Pre-snapshot mutations are unsafe because computing a partial-update
@@ -1223,6 +1226,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // Listener-level idempotency so the hook can safely call load() on
         // every mount (including Strict Mode's mount-cleanup-remount cycle).
         if (unsubscribeListener && !isStopped) return
+        const wasStopped = isStopped
         isStopped = false
         minLoadTimeElapsed = false
         if (!state.isActive) {
@@ -1230,13 +1234,13 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             state.isLoading = true
             notify()
         }
-        if (unsubscribeListener) {
-            // stop() had not removed the listener yet, so go on with it.
+        if (wasStopped) {
             store.reportSyncState(syncKey, getPublicState().isSynced)
-            scheduleAutosaveOfEdits()
-        } else {
-            startListener()
+            if (hasMissedSnapshot) notifySubscribers()
         }
+        // stop() may not have removed the listener yet. Then go on with it.
+        if (unsubscribeListener) scheduleAutosaveOfEdits()
+        else startListener()
 
         // Min load time handler — tracked so stop() can cancel it.
         minLoadTimeout = setTimeout(() => {

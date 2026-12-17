@@ -252,6 +252,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     let isStopped = false
     // Firestore ends a listener when it reports an error.
     let isListenerEnded = false
+    // Whether a snapshot after stop() changed state that no subscriber was told.
+    let hasMissedSnapshot = false
     let autosaveTimeout: ReturnType<typeof setTimeout> | null = null
     // Whether an edit was made after the last sync() submitted localState.
     let hasUnsubmittedEdit = false
@@ -333,6 +335,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     }
 
     const notifySubscribers = () => {
+        hasMissedSnapshot = false
         const publicState = getState()
         subscribers.forEach((fn) => fn(publicState))
     }
@@ -349,8 +352,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     const snapshotBatcher = getSnapshotBatcher(store)
 
     const notifySnapshot = () => {
-        if (publishState() && !isStopped)
-            snapshotBatcher.publishSnapshot(notifySubscribers)
+        if (!publishState()) return
+        if (isStopped) hasMissedSnapshot = true
+        else snapshotBatcher.publishSnapshot(notifySubscribers)
     }
 
     const updateState = (
@@ -1133,15 +1137,16 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     const load = () => {
         if (unsubscribeListener && !isStopped) return
 
+        const wasStopped = isStopped
         isStopped = false
         minLoadTimeElapsed = false
-        if (unsubscribeListener) {
-            // stop() had not removed the listener yet, so go on with it.
+        if (wasStopped) {
             store.reportSyncState(syncKey, getPublicState().isSynced)
-            scheduleAutosaveOfEdits()
-        } else {
-            startListener()
+            if (hasMissedSnapshot) notifySubscribers()
         }
+        // stop() may not have removed the listener yet. Then go on with it.
+        if (unsubscribeListener) scheduleAutosaveOfEdits()
+        else startListener()
 
         // Min load time handler — tracked so stop() can cancel it.
         minLoadTimeout = setTimeout(() => {
