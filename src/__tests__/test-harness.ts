@@ -308,6 +308,8 @@ export interface Harness {
 
     /** Deliver a listener error to the most-recent listener. */
     fireListenerError: (err: Error) => void
+    /** Whether a listener is attached that was not unsubscribed. */
+    isListening: () => boolean
 
     /** Commits issued but not yet resolved/rejected. */
     pendingCommits: () => CommitRecord[]
@@ -416,6 +418,10 @@ export const createHarness = (): Harness => {
         },
 
         fireListenerError: (err) => lastListener().onError(err),
+        isListening: () =>
+            bus.listeners.some(
+                ({ unsubscribe }) => unsubscribe.mock.calls.length === 0
+            ),
 
         pendingCommits: () => bus.commits.filter((c) => !c.deferred.settled),
         commitCount: () => bus.commits.length,

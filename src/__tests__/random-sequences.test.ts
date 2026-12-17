@@ -74,7 +74,9 @@ interface Options {
 const run = async (
     kind: 'document' | 'collection',
     seed: number,
-    options: Options
+    options: Options,
+    /** Save once more and return what is stored, with or without stop(). */
+    ending?: 'stay' | 'stop'
 ) => {
     const random = createRandom(seed * 7919)
     const h = createHarness()
@@ -265,6 +267,21 @@ const run = async (
         }
     }
 
+    if (ending) {
+        const leave = () => ending === 'stop' && sub.stop()
+        if (random() < 0.5) {
+            await save()
+            leave()
+        } else {
+            leave()
+            await undo()
+            await save()
+        }
+        await model.settle()
+        if (ending === 'stay') sub.stop()
+        return { stored: serialize(server()), log, left: h.isListening() }
+    }
+
     // Accept and deliver all that is left, and save until nothing is sent.
     for (let round = 0; round < 12; round++) {
         await model.settle()
@@ -370,6 +387,21 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             for (let seed = FROM + 1; seed <= FROM + COUNT; seed++) {
                 const failure = await run(kind, seed, options)
                 if (failure) failures.push(failure)
+            }
+            expect(failures).toEqual([])
+        },
+        600_000
+    )
+
+    it.each(Object.entries(groups))(
+        'random %s store the same when the last subscriber leaves',
+        async (_, options) => {
+            const failures = []
+            for (let seed = FROM + 1; seed <= FROM + COUNT; seed++) {
+                const stay = await run(kind, seed, options, 'stay')
+                const stop = await run(kind, seed, options, 'stop')
+                if (JSON.stringify(stay) !== JSON.stringify(stop))
+                    failures.push({ seed, stay, stop })
             }
             expect(failures).toEqual([])
         },

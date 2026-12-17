@@ -96,6 +96,8 @@ interface WriteLists<T> {
 
 /** How a document or a collection view changes with a write. */
 interface WriteOperations<T> {
+    /** Whether the write deletes a document. */
+    deletes: (write: WriteChange<T>) => boolean
     /** The view the listener shows once `write` is applied to `view`. */
     apply: (view: T | undefined, write: WriteChange<T>) => T | undefined
     /**
@@ -335,6 +337,19 @@ export const findPendingDelete = <T, D>(
 ): OutstandingWrite<T> | undefined =>
     [...unreportedWrites].reverse().find((write) => isOwnDelete(write, select))
 
+/**
+ * Resolves once Firestore has shown who deleted each document that a write in
+ * flight deletes: first its snapshot, and after a rejection its rollback.
+ * `undefined` when that is known already.
+ */
+export const getPendingDeletes = <T>(
+    { unreportedWrites, pendingRollbacks }: WriteLists<T>,
+    { deletes }: WriteOperations<T>
+): Promise<void> | undefined =>
+    unreportedWrites.filter(deletes).at(-1)?.whenShown ??
+    pendingRollbacks.filter(({ rejected }) => deletes(rejected)).at(-1)
+        ?.whenRolledBack
+
 /** Whether the snapshot of `write` is still to come and changes the view. */
 export const isWritePending = <T>(
     { unreportedWrites }: WriteLists<T>,
@@ -537,6 +552,7 @@ const rollBackDocumentWrite = <T extends FirestoreObject>(
 export const documentOperations = <
     T extends FirestoreObject,
 >(): WriteOperations<T> => ({
+    deletes: ({ payload }) => payload === null,
     apply: applyDocumentWrite,
     rollBack: rollBackDocumentWrite,
 })
@@ -559,6 +575,8 @@ export const collectionOperations = <
         return result
     }
     return {
+        deletes: ({ base, payload }) =>
+            Object.keys(base ?? {}).some((id) => !(id in (payload ?? {}))),
         apply: (view, write) =>
             forEachChangedDocument(view, write, (document, id) =>
                 applyDocumentWrite(document, documentWrite(write, id))

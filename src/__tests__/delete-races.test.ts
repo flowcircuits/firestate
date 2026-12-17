@@ -188,6 +188,39 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             expect(t.server()).toBe('A0')
         })
 
+        it('saves an edit of the undo that was made before it stops', async () => {
+            const t = open()
+            t.hold()
+            t.remove()
+            await t.save()
+            await t.undo()
+            expect(await t.save()).toBeUndefined()
+            t.edit({ f: 'B' })
+            t.stop()
+            t.runAppTimers()
+            expect(t.isListening()).toBe(true)
+            await t.release()
+            await t.settle()
+            expect(h.commitCount()).toBe(2)
+            expect(t.server()).toBe('B0')
+            expect(t.isListening()).toBe(false)
+        })
+
+        it('saves the undo when it stops and the delete is rejected later', async () => {
+            const t = open()
+            t.hold()
+            t.remove()
+            await t.save()
+            await t.undo()
+            await t.save()
+            t.stop()
+            await t.release()
+            await t.reject()
+            await t.settle()
+            expect(t.server()).toBe('A0')
+            expect(t.isListening()).toBe(false)
+        })
+
         it('keeps a redo of the delete that was saved before it stops', async () => {
             const t = open()
             t.remove()
@@ -346,6 +379,83 @@ describe.each(['document', 'collection'] as const)('%s', (kind) => {
             t.deliverAll()
             expect(t.state().view).toBe('-')
             expect(await t.finish()).toMatchObject({ view: '-', server: '-' })
+        })
+
+        describe('that was queued first, when the last subscriber leaves', () => {
+            const stopDuringSave = async () => {
+                const t = open()
+                t.hold()
+                await t.remoteDelete()
+                t.remove()
+                await t.save()
+                await t.undo()
+                expect(await t.save()).toBeUndefined()
+                return t
+            }
+
+            it('wins over the save of the undo', async () => {
+                const t = await stopDuringSave()
+                t.stop()
+                t.runAppTimers()
+                await t.release()
+                await t.settle()
+                expect(h.commitCount()).toBe(1)
+                expect(t.server()).toBe('-')
+                expect(t.isListening()).toBe(false)
+            })
+
+            it('wins when our delete is rejected before its snapshot', async () => {
+                const t = await stopDuringSave()
+                t.edit({ f: 'B' })
+                t.stop()
+                await t.release()
+                await t.reject()
+                await t.settle()
+                expect(h.commitCount()).toBe(1)
+                expect(t.server()).toBe('-')
+                expect(t.isListening()).toBe(false)
+            })
+
+            it('wins over an undo and a save made after that', async () => {
+                const t = open()
+                t.hold()
+                await t.remoteDelete()
+                t.remove()
+                await t.save()
+                t.stop()
+                await t.undo()
+                await t.save()
+                await t.release()
+                await t.settle()
+                expect(h.commitCount()).toBe(1)
+                expect(t.server()).toBe('-')
+            })
+
+            it('does not win over an explicit creation', async () => {
+                const t = open()
+                t.hold()
+                await t.remoteDelete()
+                t.remove()
+                await t.save()
+                t.create({ f: 'N', g: 1 })
+                await t.save()
+                t.stop()
+                await t.release()
+                await t.settle()
+                expect(t.server()).toBe('N1')
+                expect(t.isListening()).toBe(false)
+            })
+
+            it('wins when the subscription starts again', async () => {
+                const t = await stopDuringSave()
+                t.stop()
+                t.load()
+                await t.release()
+                await t.settle()
+                expect(t.state()).toMatchObject({ view: '-', isSynced: true })
+                expect(t.server()).toBe('-')
+                expect(t.isListening()).toBe(true)
+            })
         })
 
         it('does not remove a document that the user creates after it', async () => {
@@ -561,6 +671,21 @@ describe('a collection batch with a delete and another document', () => {
         t.sub.stop()
         await t.model.settle()
         expect(t.model.server()).toMatchObject({ X: A, Y: A, Z: A })
+    })
+
+    it('restores only our own delete when it stops during the save', async () => {
+        const t = open()
+        await t.deleteRemotely('Y')
+        t.sub.getHandle().remove('X')
+        t.sub.getHandle().remove('Y')
+        await t.save()
+        await store.undoManager.undo()
+        await store.undoManager.undo()
+        await t.save()
+        await t.changeRemotely('Z', A)
+        t.sub.stop()
+        await t.model.settle()
+        expect(Object.keys(t.model.server()).sort()).toEqual(['X', 'Z'])
     })
 
     it('follows a rollback of only one document', async () => {

@@ -28,6 +28,7 @@ import {
     findPendingDelete,
     findPendingRollback,
     getExpectedView,
+    getPendingDeletes,
     getRolledBackView,
     getWriteBase,
     isOwnDelete,
@@ -261,6 +262,9 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const operations = collectionOperations<TData>()
     const subscribers = new Set<Subscriber<CollectionState<TData>>>()
     let unsubscribeListener: Unsubscribe | null = null
+    // See document.ts.
+    let isStopped = false
+    let isListenerEnded = false
     // Documents that add() created again after a local delete. Unlike an undo of
     // that delete, they do not give way to another client's delete.
     const recreatedIds = new Set<string>()
@@ -336,7 +340,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         cachedHandle = null
         // Reuse the published state as the cached snapshot (see document.ts).
         cachedState = publicState
-        store.reportSyncState(syncKey, publicState.isSynced)
+        if (!isStopped) store.reportSyncState(syncKey, publicState.isSynced)
         return true
     }
 
@@ -357,7 +361,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     const snapshotBatcher = getSnapshotBatcher(store)
 
     const notifySnapshot = () => {
-        if (publishState()) snapshotBatcher.publishSnapshot(notifySubscribers)
+        if (publishState() && !isStopped)
+            snapshotBatcher.publishSnapshot(notifySubscribers)
     }
 
     // Pre-snapshot mutations are unsafe because computing a partial-update
@@ -596,6 +601,17 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             autosaveTimeout = setTimeout(() => {
                 sync()
             }, autosave)
+        }
+    }
+
+    // See document.ts.
+    const scheduleAutosaveOfEdits = () => {
+        if (
+            !isStopped &&
+            state.localState !== undefined &&
+            state.writeError === undefined
+        ) {
+            scheduleAutosave()
         }
     }
 
@@ -1133,19 +1149,20 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // user's update() during the inflight write already scheduled an
         // autosave, so this is mostly defensive. Edits whose batch was rejected
         // wait for an explicit retry instead.
-        if (state.localState !== undefined && state.writeError === undefined) {
-            scheduleAutosave()
-        }
+        scheduleAutosaveOfEdits()
 
         notifySnapshot()
     }
 
     const handleError = (error: Error) => {
-        if (retryOnError) {
+        isListenerEnded = true
+        if (isStopped) {
+            detach()
+        } else if (retryOnError) {
             console.warn('Collection listener error, retrying:', error)
             retryTimeout = setTimeout(() => {
                 stop()
-                startListener()
+                load()
             }, retryInterval)
         } else {
             state.error = error
@@ -1163,10 +1180,8 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
     }
 
     const startListener = () => {
-        if (unsubscribeListener) return
-
         loaded = false
-        minLoadTimeElapsed = false
+        isListenerEnded = false
 
         const q = buildCollectionQuery(
             collectionRef,
@@ -1188,6 +1203,40 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
             },
             handleError
         )
+    }
+
+    const detach = () => {
+        unsubscribeListener?.()
+        unsubscribeListener = null
+    }
+
+    // See document.ts.
+    const detachWhenSettled = (): void => {
+        if (!isStopped) return
+        const pendingDeletes = getPendingDeletes(state, operations)
+        if (pendingDeletes && !isListenerEnded)
+            void pendingDeletes.then(detachWhenSettled)
+        else detach()
+    }
+
+    const load = () => {
+        // Listener-level idempotency so the hook can safely call load() on
+        // every mount (including Strict Mode's mount-cleanup-remount cycle).
+        if (unsubscribeListener && !isStopped) return
+        isStopped = false
+        minLoadTimeElapsed = false
+        if (!state.isActive) {
+            state.isActive = true
+            state.isLoading = true
+            notify()
+        }
+        if (unsubscribeListener) {
+            // stop() had not removed the listener yet, so go on with it.
+            store.reportSyncState(syncKey, getPublicState().isSynced)
+            scheduleAutosaveOfEdits()
+        } else {
+            startListener()
+        }
 
         // Min load time handler — tracked so stop() can cancel it.
         minLoadTimeout = setTimeout(() => {
@@ -1200,26 +1249,11 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         }, minLoadTime)
     }
 
-    const load = () => {
-        // Listener-level idempotency so the hook can safely call load() on
-        // every mount (including Strict Mode's mount-cleanup-remount cycle).
-        if (unsubscribeListener) return
-        if (!state.isActive) {
-            state.isActive = true
-            state.isLoading = true
-            notify()
-        }
-        startListener()
-    }
-
     const stop = () => {
+        isStopped = true
         if (retryTimeout) {
             clearTimeout(retryTimeout)
             retryTimeout = null
-        }
-        if (unsubscribeListener) {
-            unsubscribeListener()
-            unsubscribeListener = null
         }
         cancelAutosave()
         if (minLoadTimeout) {
@@ -1230,6 +1264,7 @@ export const createCollectionSubscription = <TData extends FirestoreObject>(
         // Drop this subscription's entry from the global sync-state map so
         // an unmounted hook does not leave useIsSynced stuck at false.
         store.unregisterSyncState(syncKey)
+        detachWhenSettled()
     }
 
     const subscribe = (fn: Subscriber<CollectionState<TData>>): Unsubscribe => {

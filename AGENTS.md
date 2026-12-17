@@ -203,6 +203,9 @@ Preserve these unless the task explicitly changes them.
 - Unmounting the last subscriber clears the shared autosave timer and
   unregisters its sync state. Pending debounced edits are not automatically
   flushed on `stop()`.
+  `stop()` keeps the Firestore listener until it has shown who made each delete
+  in flight, because a waiting save of an undo needs to know. Do not remove the
+  listener directly.
 - Listener snapshots update state (`getState()`/`getHandle()`) at once, but
   the subscriber fan-out is batched per task (`src/core/snapshot-batcher.ts`):
   the first snapshot of a task notifies synchronously, and later snapshots in

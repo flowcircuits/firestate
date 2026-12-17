@@ -367,6 +367,9 @@ export const openModel = (
         /** Accept and deliver all that is left, without another save. */
         settle: model.settle,
         server: () => show(model.server().X),
+        load: sub.load,
         stop: sub.stop,
+        /** Whether the Firestore listener is still attached. */
+        isListening: () => h.isListening(),
     }
 }

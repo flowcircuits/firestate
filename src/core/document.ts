@@ -26,6 +26,7 @@ import {
     findPendingDelete,
     findPendingRollback,
     getExpectedView,
+    getPendingDeletes,
     getRolledBackView,
     getWriteBase,
     isOwnDelete,
@@ -247,6 +248,10 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     const operations = documentOperations<TData>()
     const subscribers = new Set<Subscriber<DocumentState<TData>>>()
     let unsubscribeListener: Unsubscribe | null = null
+    // Whether stop() was called. The listener can still be attached: see stop().
+    let isStopped = false
+    // Firestore ends a listener when it reports an error.
+    let isListenerEnded = false
     let autosaveTimeout: ReturnType<typeof setTimeout> | null = null
     // Whether an edit was made after the last sync() submitted localState.
     let hasUnsubmittedEdit = false
@@ -323,7 +328,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // Reuse the just-built state as the cached snapshot so getState() and
         // the published value share one identity-stable reference.
         cachedState = publicState
-        store.reportSyncState(syncKey, publicState.isSynced)
+        if (!isStopped) store.reportSyncState(syncKey, publicState.isSynced)
         return true
     }
 
@@ -344,7 +349,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     const snapshotBatcher = getSnapshotBatcher(store)
 
     const notifySnapshot = () => {
-        if (publishState()) snapshotBatcher.publishSnapshot(notifySubscribers)
+        if (publishState() && !isStopped)
+            snapshotBatcher.publishSnapshot(notifySubscribers)
     }
 
     const updateState = (
@@ -526,6 +532,16 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
             autosaveTimeout = setTimeout(() => {
                 sync()
             }, autosave)
+        }
+    }
+
+    const scheduleAutosaveOfEdits = () => {
+        if (
+            !isStopped &&
+            state.localState !== undefined &&
+            state.writeError === undefined
+        ) {
+            scheduleAutosave()
         }
     }
 
@@ -807,9 +823,8 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         const expected = getExpected()
 
         // An undo of our delete creates the document again only if it was our
-        // delete. Wait until Firestore has shown who deleted it. When stop() comes
-        // first, this still saves the edits of that moment, because the caller
-        // asked for a save and an edit must not get lost.
+        // delete. Wait until Firestore has shown who deleted it. stop() keeps
+        // the listener until then, so this also holds after it.
         const pendingDelete =
             expected === undefined && state.isRestore
                 ? findPendingDelete(state, (view) => view)
@@ -1033,10 +1048,9 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // If local edits exist and aren't currently being synced, schedule an
         // autosave. Covers the case where set() ran before the first snapshot
         // arrived and the initial sync attempt bailed early. An edit whose write
-        // was rejected waits for an explicit retry instead.
-        if (state.localState !== undefined && state.writeError === undefined) {
-            scheduleAutosave()
-        }
+        // was rejected waits for an explicit retry instead. After stop() only a
+        // save that was asked for is sent.
+        scheduleAutosaveOfEdits()
 
         notifySnapshot()
     }
@@ -1092,7 +1106,10 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     }
 
     const handleError = (error: Error) => {
-        if (retryOnError) {
+        isListenerEnded = true
+        if (isStopped) {
+            detach()
+        } else if (retryOnError) {
             console.warn('Document listener error, retrying:', error)
             retryTimeout = setTimeout(() => {
                 stop()
@@ -1114,25 +1131,17 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
     }
 
     const load = () => {
-        if (unsubscribeListener) {
-            return
-        }
+        if (unsubscribeListener && !isStopped) return
 
-        loaded = false
+        isStopped = false
         minLoadTimeElapsed = false
-
-        unsubscribeListener = onSnapshot(
-            docRef,
-            (snapshot) => {
-                const shown = takeShownWrite(state)
-                if (snapshot.exists()) {
-                    handleSnapshot(snapshot.data(), shown)
-                } else if (shown || !snapshot.metadata.fromCache) {
-                    handleMissingDocument(shown)
-                }
-            },
-            handleError
-        )
+        if (unsubscribeListener) {
+            // stop() had not removed the listener yet, so go on with it.
+            store.reportSyncState(syncKey, getPublicState().isSynced)
+            scheduleAutosaveOfEdits()
+        } else {
+            startListener()
+        }
 
         // Min load time handler — tracked so stop() can cancel it.
         minLoadTimeout = setTimeout(() => {
@@ -1145,11 +1154,41 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         }, minLoadTime)
     }
 
+    const startListener = () => {
+        loaded = false
+        isListenerEnded = false
+        unsubscribeListener = onSnapshot(
+            docRef,
+            (snapshot) => {
+                const shown = takeShownWrite(state)
+                if (snapshot.exists()) {
+                    handleSnapshot(snapshot.data(), shown)
+                } else if (shown || !snapshot.metadata.fromCache) {
+                    handleMissingDocument(shown)
+                }
+            },
+            handleError
+        )
+    }
+
+    const detach = () => {
+        unsubscribeListener?.()
+        unsubscribeListener = null
+    }
+
+    // After stop(), keep the listener until it has shown who deleted each document
+    // that a write in flight deletes. A save of an undo can wait for that, also one
+    // that starts after stop(). Nobody reads the state any more.
+    const detachWhenSettled = (): void => {
+        if (!isStopped) return
+        const pendingDeletes = getPendingDeletes(state, operations)
+        if (pendingDeletes && !isListenerEnded)
+            void pendingDeletes.then(detachWhenSettled)
+        else detach()
+    }
+
     const stop = () => {
-        if (unsubscribeListener) {
-            unsubscribeListener()
-            unsubscribeListener = null
-        }
+        isStopped = true
         cancelAutosave()
         if (retryTimeout) {
             clearTimeout(retryTimeout)
@@ -1163,6 +1202,7 @@ export const createDocumentSubscription = <TData extends FirestoreObject>(
         // Drop this subscription's entry from the global sync-state map so
         // an unmounted hook does not leave useIsSynced stuck at false.
         store.unregisterSyncState(syncKey)
+        detachWhenSettled()
     }
 
     const subscribe = (fn: Subscriber<DocumentState<TData>>): Unsubscribe => {

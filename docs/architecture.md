@@ -351,8 +351,10 @@ document, or whether a rollback has passed.
 - Until our delete is shown, or its rollback has passed, Firestate does not know
   who deleted the document. `sync()` then waits before it creates the document
   again for an undo. An explicit `set()` or `add()` does not wait and always
-  creates the document. A waiting save still runs after `stop()`,
-  with the edits of that moment.
+  creates the document. After `stop()` the subscription keeps
+  its listener until this is known for every delete in flight
+  (`detachWhenSettled`), and removes it then. So a waiting save still runs, with
+  the edits up to `stop()`, and another client's earlier delete still wins.
 - While an undo has the document back already, later edits use `updateDoc`, so they
   cannot create it again after another client's delete.
 - A write that changes nothing the listener can see raises no snapshot. Its second
