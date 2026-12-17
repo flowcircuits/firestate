@@ -71,8 +71,9 @@ test harness live in `src/__tests__/`.
   update, delete, sync, conflict rebase.
 - `src/core/collection.ts` - collection subscription, add, update, remove,
   batched sync, lazy loading.
-- `src/core/outstanding-write.ts` - tracks unsettled writes and takes a rejected
-  one back out of the confirmed state.
+- `src/core/outstanding-write.ts` - tracks unsettled and not yet shown writes,
+  recognizes the echo of an older write, and takes a rejected write back out of
+  the confirmed state.
 - `src/core/shared-subscription.ts` - per-store, per-definition registry that
   ref-counts subscriptions keyed by `(path, doc id / query)` so every hook on
   the same resource shares one listener and one state. `readOnly` is a per-handle
@@ -202,6 +203,9 @@ Preserve these unless the task explicitly changes them.
 - Unmounting the last subscriber clears the shared autosave timer and
   unregisters its sync state. Pending debounced edits are not automatically
   flushed on `stop()`.
+  `stop()` keeps the Firestore listener until it has shown who made each delete
+  in flight, because a waiting save of an undo needs to know. Do not remove the
+  listener directly.
 - Listener snapshots update state (`getState()`/`getHandle()`) at once, but
   the subscriber fan-out is batched per task (`src/core/snapshot-batcher.ts`):
   the first snapshot of a task notifies synchronously, and later snapshots in
@@ -219,7 +223,14 @@ Preserve these unless the task explicitly changes them.
   `localState = applyDiff(newSnapshot, computeDiff(baseline, localState))`, then
   the baseline advances. Untouched fields follow the server; the client's own
   edits survive; same-field concurrent edits stay last-write-wins (local edit
-  preserved and re-sent). Do not gate this rebase on `waitingForUpdate`.
+  preserved and re-sent). Do not gate this rebase on a write being in flight.
+- Snapshots arrive late but in submission order. While a write's snapshot is still
+  to come, an edit equal to `syncState` is unsaved, and the snapshot of an older
+  write, or one raised before a rollback, must not absorb an edit. A document
+  missing because of our own delete is not a remote delete. Decide which write a
+  snapshot belongs to, and whether a rollback has passed, only with `fence`
+  (`onSnapshotsInSync`) in `src/core/outstanding-write.ts`, never with a timer. See
+  "Document Subscriptions" and "Rejected writes" in `docs/architecture.md`.
 - A rejected write stays available for an explicit retry, even after its
   optimistic echo: the edit stays in `localState`, `isSynced` is `false`, and
   `error` is set until the edit is saved or nothing is left to save. Snapshots
@@ -264,7 +275,16 @@ Add or update focused tests near the behavior being changed:
   `src/__tests__/date-timestamp.test.ts`.
 - Structural sharing and dev-mode freezing (identity across edits, snapshots,
   and rebases): `src/__tests__/structural-sharing.test.ts`.
+- Documents that hold a `DocumentReference`:
+  `src/__tests__/document-reference.test.ts`.
 - Rejected writes and retry: `src/__tests__/rejected-write.test.ts`.
+- Own and remote deletes in flight: `src/__tests__/delete-races.test.ts`.
+- Overlapping writes and late snapshots: `src/__tests__/inflight-edit.test.ts`,
+  `src/__tests__/overlapping-writes.test.ts`, and
+  `src/__tests__/late-snapshots.test.ts`. `src/__tests__/snapshot-model.ts`
+  models the SDK queue, the delivery of its events, and the app's timers, which
+  advance independently. `src/__tests__/firestore-ordering.test.ts` checks the
+  order that `fence` relies on with the real SDK.
 - Snapshot burst batching: `src/__tests__/snapshot-batching.test.ts`.
 - Undo behavior: `src/utils/undo.test.ts`.
 - Store/global sync behavior: `src/core/store.test.ts`.

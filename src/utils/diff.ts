@@ -1,6 +1,8 @@
 import {
     deleteField,
+    DocumentReference,
     FieldPath,
+    FieldValue,
     serverTimestamp,
     Timestamp,
     WithFieldValue,
@@ -21,9 +23,10 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
  * Check if a value is a Firestore opaque type: a FieldValue sentinel
  * (`serverTimestamp`, `deleteField`, `increment`, `arrayUnion`,
  * `arrayRemove`, …) or a value type the SDK ships with its own identity
- * semantics (`Timestamp`, `DocumentReference`, `GeoPoint`, `Bytes`,
- * `VectorValue`). They all expose `.isEqual()` and have a non-plain
- * prototype.
+ * semantics (`Timestamp`, `GeoPoint`, `Bytes`, `VectorValue`). They all
+ * expose `.isEqual()` and have a non-plain prototype. A `DocumentReference`
+ * from the modular SDK has no `.isEqual()`, so this returns `false` for it;
+ * {@link deepClone} recognizes it by class.
  *
  * The diff / clone pipeline must treat these as **opaque**: never iterate
  * their keys, never substitute their values, never compare them by `===`.
@@ -349,6 +352,55 @@ export const dropCommittedSentinels = (
 }
 
 /**
+ * Copy into `target` each transform sentinel that `a` and `b` share. They are
+ * compared by identity: each `serverTimestamp()` or `increment()` call makes a
+ * new object, so a transform requested again in a later edit is not shared.
+ *
+ * @internal
+ */
+export const withSharedTransforms = <T extends FirestoreObject>(
+    target: T,
+    a: FirestoreObject,
+    b: FirestoreObject
+): T => {
+    const result: Record<string, unknown> = { ...target }
+    for (const [key, value] of Object.entries(a)) {
+        const other = b[key]
+        if (value instanceof FieldValue) {
+            if (value === other) result[key] = value
+        } else if (isPlainObject(value) && isPlainObject(other)) {
+            const current = result[key]
+            if (value === current) continue
+            // The map can be new in both. Add it only to hold a transform.
+            const isMap = isPlainObject(current)
+            const nested = withSharedTransforms(
+                isMap ? current : {},
+                value,
+                other
+            )
+            if (isMap || !isDiffEmpty(nested)) result[key] = nested
+        }
+    }
+    return result as T
+}
+
+/**
+ * Whether a snapshot can hold another value than the one written: a transform
+ * sentinel, a `Date` (stored as a `Timestamp`), or a value without `.isEqual`
+ * such as a `DocumentReference`. An array is when one of its items is.
+ */
+const isStoredDifferently = (value: unknown): boolean => {
+    if (value instanceof FieldValue) return true
+    if (Array.isArray(value)) return value.some(isStoredDifferently)
+    if (isPlainObject(value)) {
+        return Object.values(value).some(isStoredDifferently)
+    }
+    return (
+        value !== null && typeof value === 'object' && !isFirestoreOpaque(value)
+    )
+}
+
+/**
  * Apply a Firestore diff to a target object in place (mutating).
  * Handles deleteField(), serverTimestamp(), and nested objects.
  *
@@ -423,7 +475,9 @@ export const deepClone = <T>(value: T): T => {
         return value
     }
 
-    if (isFirestoreOpaque(value)) {
+    // A modular DocumentReference has no `.isEqual`, so isFirestoreOpaque
+    // misses it. Walking its keys would recurse through the SDK's internals.
+    if (isFirestoreOpaque(value) || value instanceof DocumentReference) {
         return value
     }
 
@@ -676,12 +730,17 @@ export const applyDiff = <T extends FirestoreObject>(
  * Use this instead of `applyDiff(current, computeDiff(after, before))`, which
  * cannot bring back a removed empty map because a diff has no entry for it.
  *
+ * With `onlyShown`, leave a path alone when `current` does not show its `after`
+ * value there. An `after` value that {@link isStoredDifferently} counts as shown
+ * when the value is no longer `before`.
+ *
  * @internal
  */
 export const revertChange = <T extends FirestoreObject>(
     current: T,
     before: T,
-    after: T
+    after: T,
+    onlyShown = false
 ): T => {
     const result: Record<string, unknown> = { ...current }
     for (const key of new Set([
@@ -692,14 +751,25 @@ export const revertChange = <T extends FirestoreObject>(
         const afterValue = after[key]
         const currentValue = result[key]
         if (isDeepEqual(beforeValue, afterValue)) continue
-        if (beforeValue === undefined) {
-            delete result[key]
-        } else if (
+        const isNested =
             isPlainObject(beforeValue) &&
             isPlainObject(afterValue) &&
             isPlainObject(currentValue)
-        ) {
-            result[key] = revertChange(currentValue, beforeValue, afterValue)
+        if (onlyShown && !isNested) {
+            const isShown = isStoredDifferently(afterValue)
+                ? !valuesEqualForNoOp(currentValue, beforeValue)
+                : valuesEqualForNoOp(currentValue, afterValue)
+            if (!isShown) continue
+        }
+        if (beforeValue === undefined) {
+            delete result[key]
+        } else if (isNested) {
+            result[key] = revertChange(
+                currentValue,
+                beforeValue,
+                afterValue,
+                onlyShown
+            )
         } else {
             result[key] = beforeValue
         }

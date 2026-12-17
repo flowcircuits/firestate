@@ -29,6 +29,11 @@ import { vi } from 'vitest'
 export interface SnapMeta {
     fromCache?: boolean
     hasPendingWrites?: boolean
+    /**
+     * What raised the snapshot. By default the oldest write that no snapshot has
+     * shown yet, if there is one. `other` is another client or a rollback.
+     */
+    raisedBy?: 'other'
 }
 
 /** A promise whose resolution a test controls. */
@@ -93,6 +98,10 @@ export interface CommitRecord {
     fieldArgs?: unknown[]
     ops?: BatchOp[]
     deferred: Deferred<void>
+    /** The in-sync listeners that were added before this commit. */
+    fences: number
+    /** Whether a test has fired the snapshot this commit raised. */
+    isShown?: boolean
 }
 
 export interface ListenerRecord {
@@ -107,11 +116,57 @@ interface Bus {
     commits: CommitRecord[]
     autoIds: string[]
     autoCounter: number
+    /** Callbacks of the in-sync listeners, in the order they were added. */
+    fences: (() => void)[]
+    fencesRun: number
+    /** A model can take over when operations run and snapshots are raised. */
+    model?: {
+        onFence: (callback: () => void) => void
+        onCommit: (commit: CommitRecord) => void
+    }
 }
 
 // Module singleton shared between the (hoisted) `vi.mock` factory and the
 // test's `createHarness()` import. Reset per-test by `createHarness()`.
-const bus: Bus = { listeners: [], commits: [], autoIds: [], autoCounter: 0 }
+const bus: Bus = {
+    listeners: [],
+    commits: [],
+    autoIds: [],
+    autoCounter: 0,
+    fences: [],
+    fencesRun: 0,
+}
+
+/** Let a model decide when operations run. Reset by `createHarness()`. */
+export const installModel = (model: Bus['model']) => {
+    bus.model = model
+}
+
+const addCommit = (commit: Omit<CommitRecord, 'fences'>) => {
+    const record = { ...commit, fences: bus.fences.length }
+    bus.commits.push(record)
+    bus.model?.onCommit(record)
+}
+
+/** Deliver the first event of the oldest in-sync listeners, up to `count`. */
+const runFences = (count: number) => {
+    while (bus.fencesRun < Math.min(count, bus.fences.length)) {
+        bus.fences[bus.fencesRun++]!()
+    }
+}
+
+/** Put a snapshot in its place between the fences. */
+const passFences = (meta?: SnapMeta) => {
+    if (meta?.raisedBy === 'other' || bus.model) return
+    const next = bus.commits.find((commit) => !commit.isShown)
+    if (next) {
+        next.isShown = true
+        runFences(next.fences)
+        return
+    }
+    const last = bus.commits.at(-1)
+    if (last) runFences(last.fences + 1)
+}
 
 /**
  * Build the mocked `firebase/firestore` module. `actual` is the real module
@@ -149,9 +204,30 @@ export const buildFirestoreMock = (
             onNext = args[2] as (snap: unknown) => void
             onError = (args[3] as (err: Error) => void) ?? (() => {})
         }
-        const unsubscribe = vi.fn()
-        bus.listeners.push({ ref, onNext, onError, unsubscribe })
+        let isActive = true
+        const unsubscribe = vi.fn(() => {
+            isActive = false
+        })
+        bus.listeners.push({
+            ref,
+            onNext: (snap) => {
+                if (isActive) onNext(snap)
+            },
+            onError,
+            unsubscribe,
+        })
         return unsubscribe
+    }),
+    onSnapshotsInSync: vi.fn((_firestore: unknown, next: () => void) => {
+        let isActive = true
+        const fence = () => {
+            if (isActive) next()
+        }
+        bus.fences.push(fence)
+        bus.model?.onFence(fence)
+        return () => {
+            isActive = false
+        }
     }),
     writeBatch: vi.fn(() => {
         const ops: BatchOp[] = []
@@ -176,14 +252,14 @@ export const buildFirestoreMock = (
             }),
             commit: vi.fn(() => {
                 const deferred = new Deferred<void>()
-                bus.commits.push({ kind: 'batch', ops, deferred })
+                addCommit({ kind: 'batch', ops, deferred })
                 return deferred.promise
             }),
         }
     }),
     setDoc: vi.fn((ref: unknown, data: unknown) => {
         const deferred = new Deferred<void>()
-        bus.commits.push({ kind: 'set', ref, data, deferred })
+        addCommit({ kind: 'set', ref, data, deferred })
         return deferred.promise
     }),
     updateDoc: vi.fn((ref: unknown, ...rest: unknown[]) => {
@@ -192,8 +268,9 @@ export const buildFirestoreMock = (
         // variadic field-path form `updateDoc(ref, fieldPath, value, …)`. The
         // production write path uses the latter so dotted map keys survive.
         const isObjectForm =
-            rest.length === 1 && !(rest[0] instanceof (actual.FieldPath as never))
-        bus.commits.push(
+            rest.length === 1 &&
+            !(rest[0] instanceof (actual.FieldPath as never))
+        addCommit(
             isObjectForm
                 ? { kind: 'update', ref, data: rest[0], deferred }
                 : { kind: 'update', ref, fieldArgs: rest, deferred }
@@ -202,7 +279,7 @@ export const buildFirestoreMock = (
     }),
     deleteDoc: vi.fn((ref: unknown) => {
         const deferred = new Deferred<void>()
-        bus.commits.push({ kind: 'delete', ref, deferred })
+        addCommit({ kind: 'delete', ref, deferred })
         return deferred.promise
     }),
 })
@@ -231,6 +308,8 @@ export interface Harness {
 
     /** Deliver a listener error to the most-recent listener. */
     fireListenerError: (err: Error) => void
+    /** Whether a listener is attached that was not unsubscribed. */
+    isListening: () => boolean
 
     /** Commits issued but not yet resolved/rejected. */
     pendingCommits: () => CommitRecord[]
@@ -246,6 +325,9 @@ export interface Harness {
 
     /** Let awaited promises (e.g. an in-flight commit's `.then`) settle. */
     flushMicrotasks: () => Promise<void>
+
+    /** Let Firestore deliver everything it raised: no snapshot is left. */
+    runFences: () => void
 }
 
 const makeDocSnap = (data: object | null, meta?: SnapMeta) => ({
@@ -289,6 +371,9 @@ export const createHarness = (): Harness => {
     bus.commits = []
     bus.autoIds = []
     bus.autoCounter = 0
+    bus.fences = []
+    bus.fencesRun = 0
+    bus.model = undefined
 
     const lastListener = (): ListenerRecord => {
         const l = bus.listeners[bus.listeners.length - 1]
@@ -303,31 +388,40 @@ export const createHarness = (): Harness => {
     return {
         listeners: () => bus.listeners,
 
-        fireDocSnapshot: (data, meta) =>
-            lastListener().onNext(makeDocSnap(data, meta)),
-        fireDocEcho: (data) =>
-            lastListener().onNext(
-                makeDocSnap(data, { hasPendingWrites: true })
-            ),
-        fireDocConfirmed: (data) =>
+        fireDocSnapshot: (data, meta) => {
+            passFences(meta)
+            lastListener().onNext(makeDocSnap(data, meta))
+        },
+        fireDocEcho: (data) => {
+            passFences()
+            lastListener().onNext(makeDocSnap(data, { hasPendingWrites: true }))
+        },
+        fireDocConfirmed: (data) => {
+            passFences()
             lastListener().onNext(
                 makeDocSnap(data, { hasPendingWrites: false })
-            ),
+            )
+        },
 
         fireCollectionSnapshot: (docs, meta) => {
-            const entries: Record<
-                string,
-                { data: object; meta?: SnapMeta }
-            > = {}
+            const entries: Record<string, { data: object; meta?: SnapMeta }> =
+                {}
             for (const [id, data] of Object.entries(docs)) {
                 entries[id] = { data, meta }
             }
+            passFences(meta)
             lastListener().onNext(makeCollSnap(entries, meta))
         },
-        fireCollectionSnapshotPerDoc: (entries, aggregateMeta) =>
-            lastListener().onNext(makeCollSnap(entries, aggregateMeta)),
+        fireCollectionSnapshotPerDoc: (entries, aggregateMeta) => {
+            passFences(aggregateMeta)
+            lastListener().onNext(makeCollSnap(entries, aggregateMeta))
+        },
 
         fireListenerError: (err) => lastListener().onError(err),
+        isListening: () =>
+            bus.listeners.some(
+                ({ unsubscribe }) => unsubscribe.mock.calls.length === 0
+            ),
 
         pendingCommits: () => bus.commits.filter((c) => !c.deferred.settled),
         commitCount: () => bus.commits.length,
@@ -350,5 +444,7 @@ export const createHarness = (): Harness => {
             await Promise.resolve()
             await Promise.resolve()
         },
+
+        runFences: () => runFences(bus.fences.length),
     }
 }

@@ -221,6 +221,8 @@ describe.each([
         expectFailed(t)
 
         await sync(t)
+        // Firestore raises nothing for the retry.
+        h.runFences()
         await resolve()
         expect(t.data()).toEqual({ f: 'B', g: 0 })
         expectClean(t)
@@ -425,6 +427,8 @@ describe.each([
         await reject()
         expectFailed(t)
         await sync(t)
+        // Firestore raises nothing for the retry.
+        h.runFences()
         await resolve()
         expect(t.data()).toBeUndefined()
         expectClean(t)
@@ -615,6 +619,8 @@ describe('undo of a rejected collection delete', () => {
     it('writes nothing while the listener does not show the document', async () => {
         const { sub, undo } = await removeRejected()
         undo()
+        // Firestore has delivered everything, and there was no rollback.
+        h.runFences()
         await sub.sync()
         expect(h.commitCount()).toBe(1)
         expect(sub.getState()).toMatchObject({

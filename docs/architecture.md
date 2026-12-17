@@ -310,11 +310,59 @@ the user's actual edits are preserved. If the rebase leaves nothing differing
 from the server, `localState` is dropped and the subscription is back in sync.
 
 For both documents and collections, the first snapshot after a write is
-submitted also reapplies edits measured against that write's captured payload.
+submitted also reapplies edits measured against what that write shows.
 This preserves a newer local edit made before the listener echo, even when it
 returns a field to its previous snapshot value (`A → write B → edit A`). The
 echo of B must leave A visible and dirty so the next sync writes A. Unedited
 fields still follow the incoming snapshot.
+
+Firestore raises a snapshot for each change of the listener's view, in order, but
+delivers it later. More writes, and the results of earlier ones, can come first.
+Each subscription therefore keeps the writes whose snapshot is still to come
+(`unreportedWrites` in `src/core/outstanding-write.ts`), each with the view it
+should produce.
+
+Elapsed time does not tell which snapshot belongs to which write, because the SDK
+can process an event long after the app submitted a write. Firestate uses a
+**fence** instead (`fence` in `src/core/outstanding-write.ts`): a one-time
+`onSnapshotsInSync` listener. The SDK runs writes, server events, and rejections
+one at a time from a single queue. Adding that listener is an operation of the
+same queue, and its first event is delivered in order with the snapshots. So a
+fence runs after every snapshot raised before it and before every snapshot
+raised later. `src/__tests__/firestore-ordering.test.ts` checks this order with
+the real SDK. No timer may decide whether an edit is dropped, who deleted a
+document, or whether a rollback has passed.
+
+- `sync()` measures edits against the view the listener will end on, not only
+  against `syncState`. After `write B → edit A`, the edit equals `syncState` but
+  is still sent. A transform such as `increment` that a write in flight already
+  carries is not sent again.
+- `sync()` sets a fence before and after each write. A snapshot between the two
+  was raised by that write. Every other snapshot is another client's change or a
+  rollback. If it shows an older write but not the newest one (`write B → write C
+  → undo to B`, then the snapshot of B), or another client's change from before
+  them, the local edit stays dirty and the remaining writes are predicted on top
+  of that snapshot.
+- A document missing from the snapshot of our own delete is not a remote delete. A
+  local copy is then an undo of that delete: it stays, takes over later changes of
+  other clients, and the next sync creates the document again. Any other missing
+  document was deleted remotely, and that delete wins, also over the undo of our
+  own later delete of it.
+- Until our delete is shown, or its rollback has passed, Firestate does not know
+  who deleted the document. `sync()` then waits before it creates the document
+  again for an undo. An explicit `set()` or `add()` does not wait and always
+  creates the document. After `stop()` the subscription keeps
+  its listener until this is known for every delete in flight
+  (`detachWhenSettled`), and removes it then. So a waiting save still runs, with
+  the edits up to `stop()`, and another client's earlier delete still wins.
+- While an undo has the document back already, later edits use `updateDoc`, so they
+  cannot create it again after another client's delete.
+- A write that changes nothing the listener can see raises no snapshot. Its second
+  fence then removes it from the list.
+
+A delete of another client that reaches this client only after our own delete took
+effect raises no snapshot: the document is already missing. The client cannot see
+it, so an undo restores the document, as it does after any own delete.
 
 Same-field concurrent edits stay last-write-wins: the local edit is preserved
 and re-sent on the next sync. Rebasing continuously (rather than only inside the
@@ -346,6 +394,16 @@ creations, and deletes, for documents and collections.
   rejected value, and a retry then produces no echo. Until a snapshot arrives,
   Firestate keeps the last view (`viewBeforeRejection`). A difference from that
   view counts as an edit too, and a successful retry settles against it.
+- A snapshot raised before the rollback can arrive after the rejection and still
+  show the rejected value, also when it reports another client's change. Until
+  the rollback has passed (`pendingRollbacks`), Firestate takes the value out of
+  each snapshot, so none of them counts as a save or clears the error.
+- Firestore raises the rollback in the same operation that rejects the promise. A
+  fence set in the rejection handler therefore runs after it. If a rejected delete
+  got no rollback by then, another client had deleted the document first, and that
+  delete wins.
+- A later write that the server accepted can repeat the rejected edit. Firestate
+  then keeps the edit, even while a snapshot from before is still to come.
 - Deletes still win. An update whose document left the listener's view before
   the rejection is not restored. This includes a collection edit that moved its
   own document out of the query.
