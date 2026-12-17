@@ -620,8 +620,8 @@ describe('diff utilities', () => {
     // VectorValue) must survive deepClone: deepClone must not walk their own
     // keys and strip the prototype, or the first user edit on a doc holding
     // such a field would fail the write or store nonsense. GeoPoint is the
-    // proxy for the class here — the only one constructible without a Firestore
-    // instance. deepClone preserves them generically via isFirestoreOpaque.
+    // proxy for the types that isFirestoreOpaque recognizes by `.isEqual`. A
+    // modular DocumentReference has none; document-reference.test.ts covers it.
     describe('Firestore value types', () => {
         it('deepClone returns GeoPoint by reference instead of stripping its prototype', () => {
             const pt = new GeoPoint(40.7, -74.0)
