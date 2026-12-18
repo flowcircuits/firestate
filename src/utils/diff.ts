@@ -58,6 +58,24 @@ const opaqueEqual = (a: unknown, b: unknown): boolean =>
     Object.getPrototypeOf(a) === Object.getPrototypeOf(b) &&
     a.isEqual(b)
 
+/**
+ * Whether a `Date` holds exactly the same instant as another `Date` or a
+ * `Timestamp`. Firestore accepts a `Date` but stores and returns a
+ * `Timestamp`, so the snapshot that confirms a `Date` edit holds it in that
+ * form. A `Timestamp` with a fraction of a millisecond equals no `Date`. Two
+ * Timestamps compare through {@link opaqueEqual}.
+ */
+const isSameInstant = (a: unknown, b: unknown): boolean => {
+    if (b instanceof Date && !(a instanceof Date)) return isSameInstant(b, a)
+    if (!(a instanceof Date)) return false
+    if (b instanceof Date) return a.getTime() === b.getTime()
+    return (
+        b instanceof Timestamp &&
+        b.nanoseconds % 1_000_000 === 0 &&
+        b.toMillis() === a.getTime()
+    )
+}
+
 // Reference sentinels used to identify specific FieldValue kinds. The
 // Firebase SDK does not export the sentinel subclasses; the only stable
 // way to ask "is this a serverTimestamp / deleteField?" is to construct a
@@ -73,7 +91,8 @@ const isServerTimestamp = (value: unknown): boolean =>
     opaqueEqual(value, SERVER_TIMESTAMP_REF)
 
 /**
- * Check if two values are deeply equal
+ * Check if two values are deeply equal. A `Date` equals a `Timestamp` of
+ * exactly the same instant.
  */
 export const isDeepEqual = (a: unknown, b: unknown): boolean => {
     if (a === b) return true
@@ -84,6 +103,8 @@ export const isDeepEqual = (a: unknown, b: unknown): boolean => {
         if (a.length !== b.length) return false
         return a.every((item, i) => isDeepEqual(item, b[i]))
     }
+
+    if (isSameInstant(a, b)) return true
 
     // Opaque Firestore types delegate to their own `.isEqual`. Catches
     // Timestamp, DocumentReference, GeoPoint, Bytes, VectorValue and
@@ -118,11 +139,33 @@ export const isDeepEqual = (a: unknown, b: unknown): boolean => {
  * and `computeUndoDiff` depend on `isDeepEqual`'s current `NaN !== NaN` and
  * strict keys-length semantics; relaxing them there would change the wire
  * payload. Firestore opaque values (Timestamp, sentinels, refs) delegate to
- * their own `.isEqual`; arrays compare elementwise.
+ * their own `.isEqual`; arrays compare elementwise. Like `isDeepEqual`, a
+ * `Date` equals a `Timestamp` of the same instant.
  */
-export const valuesEqualForNoOp = (a: unknown, b: unknown): boolean => {
+export const valuesEqualForNoOp = (a: unknown, b: unknown): boolean =>
+    valuesEqual(a, b, false)
+
+/**
+ * {@link valuesEqualForNoOp} for deciding whether consumers must see a new
+ * value. Here a `Date` differs from a `Timestamp` of the same instant: code
+ * that calls `.toDate()` must not keep the `Date` after the snapshot replaced
+ * it with the stored `Timestamp`.
+ */
+export const valuesEqualForRender = (a: unknown, b: unknown): boolean =>
+    valuesEqual(a, b, true)
+
+const valuesEqual = (
+    a: unknown,
+    b: unknown,
+    distinguishDates: boolean
+): boolean => {
     // Primitive / reference identity, with `Object.is` so `NaN` ≡ `NaN`.
     if (Object.is(a, b)) return true
+
+    if (a instanceof Date || b instanceof Date) {
+        const sameForm = a instanceof Date && b instanceof Date
+        return (sameForm || !distinguishDates) && isSameInstant(a, b)
+    }
 
     // Opaque Firestore types compare by their own identity semantics.
     if (isFirestoreOpaque(a) || isFirestoreOpaque(b)) {
@@ -132,16 +175,16 @@ export const valuesEqualForNoOp = (a: unknown, b: unknown): boolean => {
     if (Array.isArray(a) || Array.isArray(b)) {
         if (!Array.isArray(a) || !Array.isArray(b)) return false
         if (a.length !== b.length) return false
-        return a.every((item, i) => valuesEqualForNoOp(item, b[i]))
+        return a.every((item, i) => valuesEqual(item, b[i], distinguishDates))
     }
 
     if (isPlainObject(a) && isPlainObject(b)) {
         // Union of keys: an explicit-`undefined` value on one side equals a
         // missing key on the other, because both recurse to
-        // `valuesEqualForNoOp(undefined, undefined) === true`.
+        // `valuesEqual(undefined, undefined) === true`.
         const keys = new Set([...Object.keys(a), ...Object.keys(b)])
         for (const key of keys) {
-            if (!valuesEqualForNoOp(a[key], b[key])) return false
+            if (!valuesEqual(a[key], b[key], distinguishDates)) return false
         }
         return true
     }
@@ -152,7 +195,7 @@ export const valuesEqualForNoOp = (a: unknown, b: unknown): boolean => {
 /**
  * Snapshot-side no-op collapse comparison over the observable fields shared by
  * DocumentState and CollectionState (§3/§4): returns `true` when something a
- * consumer can observe changed. `data` uses {@link valuesEqualForNoOp} so an
+ * consumer can observe changed. `data` uses {@link valuesEqualForRender} so an
  * explicit-`undefined` ≡ missing key does not count as a change. Collection
  * state additionally checks `isActive` at the call site.
  */
@@ -173,7 +216,7 @@ export const observableStateChanged = (
     prev.isLoading !== next.isLoading ||
     prev.isSynced !== next.isSynced ||
     prev.error !== next.error ||
-    !valuesEqualForNoOp(prev.data, next.data)
+    !valuesEqualForRender(prev.data, next.data)
 
 /**
  * Compute the minimal diff between two objects for Firestore updates.
@@ -227,14 +270,21 @@ export const computeDiff = <T extends FirestoreObject>(
         // through unchanged so sentinels survive into the write payload
         // for the server to expand.
         if (isFirestoreOpaque(toValue)) {
-            if (!opaqueEqual(toValue, fromValue)) {
+            if (
+                !opaqueEqual(toValue, fromValue) &&
+                !isSameInstant(toValue, fromValue)
+            ) {
                 diff[key] = toValue
             }
             continue
         }
 
-        // Primitives are compared directly
-        if (toValue !== undefined && fromValue !== toValue) {
+        // Primitives are compared directly, and a Date by its instant
+        if (
+            toValue !== undefined &&
+            fromValue !== toValue &&
+            !isSameInstant(fromValue, toValue)
+        ) {
             diff[key] = toValue
         }
     }
@@ -336,8 +386,9 @@ export const withSharedTransforms = <T extends FirestoreObject>(
 
 /**
  * Whether a snapshot can hold another value than the one written: a transform
- * sentinel, a `Date` (stored as a `Timestamp`), or a value without `.isEqual`
- * such as a `DocumentReference`. An array is when one of its items is.
+ * sentinel, or a value without `.isEqual` such as a `DocumentReference`. An
+ * array is when one of its items is. A `Date` is stored as a `Timestamp`, but
+ * it compares exactly with one (`isSameInstant`), so it is not on this list.
  */
 const isStoredDifferently = (value: unknown): boolean => {
     if (value instanceof FieldValue) return true
@@ -346,7 +397,10 @@ const isStoredDifferently = (value: unknown): boolean => {
         return Object.values(value).some(isStoredDifferently)
     }
     return (
-        value !== null && typeof value === 'object' && !isFirestoreOpaque(value)
+        value !== null &&
+        typeof value === 'object' &&
+        !(value instanceof Date) &&
+        !isFirestoreOpaque(value)
     )
 }
 
@@ -429,6 +483,11 @@ export const deepClone = <T>(value: T): T => {
     // misses it. Walking its keys would recurse through the SDK's internals.
     if (isFirestoreOpaque(value) || value instanceof DocumentReference) {
         return value
+    }
+
+    // A Date has no own keys, so walking it would return `{}`.
+    if (value instanceof Date) {
+        return new Date(value) as T
     }
 
     if (Array.isArray(value)) {
@@ -643,7 +702,9 @@ export const applyDiff = <T extends FirestoreObject>(
         // Opaque values and primitives replace by reference; plain objects
         // merge recursively onto the current plain value (or a new one). An
         // array keeps the current one when equal, otherwise it is copied so
-        // the caller's array never becomes (frozen) state.
+        // the caller's array never becomes (frozen) state. A Date also keeps
+        // an equal current value, so a confirmed Date edit takes the stored
+        // Timestamp.
         const next = isPlainObject(value)
             ? applyDiff(
                   (isPlainObject(current) ? current : {}) as FirestoreObject,
@@ -653,7 +714,9 @@ export const applyDiff = <T extends FirestoreObject>(
               ? isDeepEqual(current, value)
                   ? current
                   : deepClone(value)
-              : value
+              : isSameInstant(current, value)
+                ? current
+                : value
 
         if (!(key in source) || !Object.is(next, current)) {
             result ??= { ...source }
@@ -727,6 +790,7 @@ export const revertChange = <T extends FirestoreObject>(
  * Plain objects and arrays are walked. Firestore opaque values reuse `prev`
  * when `.isEqual` says they match. Equality is strict, like
  * {@link isDeepEqual}: an explicit-`undefined` key differs from a missing key.
+ * It is also strict about form: a `Timestamp` never becomes an equal `Date`.
  *
  * @internal
  */
@@ -735,6 +799,10 @@ export const replaceEqualDeep = <T>(prev: unknown, next: T): T => {
 
     if (isFirestoreOpaque(prev) && isFirestoreOpaque(next)) {
         return (opaqueEqual(prev, next) ? prev : next) as T
+    }
+
+    if (prev instanceof Date && next instanceof Date) {
+        return (isSameInstant(prev, next) ? prev : next) as T
     }
 
     if (Array.isArray(prev) && Array.isArray(next)) {

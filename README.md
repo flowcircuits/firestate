@@ -329,6 +329,10 @@ Pending `serverTimestamp()` values display as a frozen local `Timestamp` until
 the server confirms the write. Literal dotted field names (including nested
 map keys) are preserved; the write still sends the sentinel to Firestore.
 
+A `Date` you write displays as that `Date` until the save is confirmed. Then the
+field holds the `Timestamp` Firestore stores. Writing a `Date` equal to the
+stored `Timestamp` changes nothing and sends no write.
+
 Treat the data as immutable. Outside production builds, Firestate deep-freezes
 its state, so a mutation such as `space.name = 'x'` throws a `TypeError`.
 Change data through `update`, `set`, `add`, or `remove`.
@@ -1051,10 +1055,11 @@ import {
     mergeDiffs,
 } from '@hvakr/firestate'
 
-// Deep equality check (handles Timestamps, arrays, nested objects)
+// Deep equality check (handles Timestamps, arrays, nested objects).
+// A Date equals a Timestamp of exactly the same instant.
 isDeepEqual(obj1, obj2)
 
-// Deep clone (safe for Firestore operations, handles Timestamps)
+// Deep clone (safe for Firestore operations, handles Timestamps and Dates)
 const clone = deepClone(original)
 
 // Check if a diff has no changes

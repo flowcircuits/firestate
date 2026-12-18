@@ -119,7 +119,7 @@ Preserve these unless the task explicitly changes them.
   (`DocumentState`/`CollectionState` — `data`, `isLoading`, `isLoaded`,
   `isSynced`, `error`, and a collection's `isActive`) and returns the slice that
   drives re-renders; the hook gates purely on that slice (default value-based
-  `valuesEqualForNoOp`, or a supplied `isEqual`). A selected handle exposes ONLY
+  `valuesEqualForRender`, or a supplied `isEqual`). A selected handle exposes ONLY
   that slice as `data` plus the writer surface
   (`update`/`set`/`delete`/`add`/`remove`/`load`/`sync`) and `ref` — status
   fields are absent unless the selector folds them in, so a status flip the
@@ -247,6 +247,11 @@ Preserve these unless the task explicitly changes them.
   same prototype before it calls `.isEqual`. `VectorValue.isEqual` and
   `Bytes.isEqual` throw when they get a value of another type, so never call
   `.isEqual` across types directly.
+- A `Date` equals a `Timestamp` of exactly the same instant (`isSameInstant` in
+  `src/utils/diff.ts`) when deciding what to write and whether an edit is saved.
+  Compare exactly: a sub-millisecond difference is a real edit. The stored
+  `Timestamp` form wins in state, and consumers are notified when a `Date`
+  becomes a `Timestamp` (`valuesEqualForRender`).
 - Collections enforce deletes-win: a doc in the baseline but absent from the
   new snapshot was deleted remotely → drop it (and any local edits to it) and
   never recreate it. A doc absent from the baseline but present locally is a
@@ -266,6 +271,8 @@ Add or update focused tests near the behavior being changed:
   `src/__tests__/conflict-resolution.test.ts`,
   `src/__tests__/reconcile.test.ts`, and `src/__tests__/fieldpath.test.ts`.
 - Diff behavior: `src/utils/diff.test.ts`.
+- `Date` edits that Firestore returns as a `Timestamp`:
+  `src/__tests__/date-timestamp.test.ts`.
 - Structural sharing and dev-mode freezing (identity across edits, snapshots,
   and rebases): `src/__tests__/structural-sharing.test.ts`.
 - Documents that hold a `DocumentReference`:
